@@ -1,5 +1,7 @@
 # AgentFEM-Learning
 
+[AgentFEM Website](https://agentfem.com/) · [中文官网](https://agentfem.com/zh/)
+
 `agentfem-learning` is the optional official companion for reviewed
 scientific-learning integrations around AgentFEM. AgentFEM itself remains
 usable with any user-owned model and does not require this package. The

@@ -41,7 +41,8 @@ test = [
 "agentfem-learning.learned-constitutive" = "agentfem_learning.learned_constitutive.extension:extension"
 
 [project.urls]
-Homepage = "https://github.com/haoming-luo/agentfem-learning"
+Homepage = "https://agentfem.com/"
+Repository = "https://github.com/haoming-luo/agentfem-learning"
 AgentFEM = "https://github.com/haoming-luo/agentfem"
 Upstream-XDEM = "https://github.com/yizheng-wang/XDEM"
 
