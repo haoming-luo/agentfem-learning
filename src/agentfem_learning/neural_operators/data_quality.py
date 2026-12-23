@@ -126,15 +126,16 @@ def require_independent_operator_partitions(
     *,
     right_name: str,
     provider: str,
+    left_name: str = "training",
 ) -> None:
     """Reject exact physical-input replicas across evidence partitions."""
 
     overlap = partition_input_overlap(training, other)
     if overlap:
         raise ValueError(
-            f"{provider} training and {right_name} partitions share {overlap} exact "
+            f"{provider} {left_name} and {right_name} partitions share {overlap} exact "
             "declared operator input(s). Independent evidence must not contain "
-            "training-input replicas."
+            f"{left_name}-input replicas."
         )
 
 
@@ -194,7 +195,7 @@ def _case_arrays(values, case_count: int, *, label: str) -> tuple[tuple[str, np.
     arrays = []
     for name in sorted(values):
         array = np.asarray(values[name])
-        if array.ndim < 1 or array.shape[0] != case_count:
+        if array.ndim < 1 or array.shape[0] != case_count or not array.size:
             raise ValueError(
                 f"Operator dataset {label} array {name!r} must have {case_count} cases."
             )
@@ -222,7 +223,10 @@ def _canonical_numeric_array(array: np.ndarray) -> np.ndarray:
         dtype = np.complex128
     else:
         dtype = np.float64
-    return np.asarray(array, dtype=dtype)
+    canonical = np.asarray(array, dtype=dtype)
+    if canonical.dtype.kind in "fc":
+        canonical = canonical + 0.0  # -0.0 and +0.0 are the same physical value
+    return canonical
 
 
 def _case_fingerprint(arrays, case: int) -> str:
@@ -237,17 +241,18 @@ def _case_fingerprint(arrays, case: int) -> str:
 
 
 def _relative_output_difference(arrays, reference: int, candidate: int) -> float:
-    numerator_squared = 0.0
-    scale_squared = 0.0
+    # Never pool stress in Pa and displacement in m into a single norm.
+    maximum = 0.0
     for _, array in arrays:
-        left = array[reference].reshape(-1)
-        right = array[candidate].reshape(-1)
-        numerator_squared += float(np.vdot(left - right, left - right).real)
-        scale_squared += max(
-            float(np.vdot(left, left).real), float(np.vdot(right, right).real)
-        )
-    denominator = max(np.sqrt(scale_squared), np.finfo(float).eps)
-    return float(np.sqrt(numerator_squared) / denominator)
+        dtype = np.result_type(array.dtype, np.float64)
+        left = array[reference].astype(dtype, copy=False).reshape(-1)
+        right = array[candidate].astype(dtype, copy=False).reshape(-1)
+        scale = max(np.max(np.abs(left)), np.max(np.abs(right)))
+        if scale:
+            left, right = left / scale, right / scale
+            denominator = max(np.linalg.norm(left), np.linalg.norm(right))
+            maximum = max(maximum, float(np.linalg.norm(left - right) / denominator))
+    return maximum
 
 
 __all__ = [

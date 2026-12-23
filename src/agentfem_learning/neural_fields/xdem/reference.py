@@ -25,8 +25,11 @@ class ReferenceTrainingOptions:
     device: str = "cpu"
     dtype: str = "float64"
     progress: bool = False
+    crack_face_penalty: float = 0.0
 
     def __post_init__(self) -> None:
+        if not np.isfinite(self.crack_face_penalty) or self.crack_face_penalty < 0:
+            raise ValueError("crack_face_penalty must be finite and nonnegative.")
         if int(self.adam_epochs) <= 0:
             raise ValueError("adam_epochs must be positive.")
         if int(self.lbfgs_steps) < 0:

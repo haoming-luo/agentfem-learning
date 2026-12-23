@@ -49,6 +49,24 @@ def _check(name: str, accepted: bool, observed: object, expected: object):
     return CalibrationCheck(name, bool(accepted), observed, expected)
 
 
+def _declared(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value == value.strip()
+        and not value.casefold().startswith(("replace_with_", "replace with "))
+    )
+
+
+def _error(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
 def evaluate_calibration_evidence(
     record: Mapping[str, object],
 ) -> CalibrationEvidenceReport:
@@ -59,6 +77,8 @@ def evaluate_calibration_evidence(
     scientific work outside this structural validator.
     """
 
+    if not isinstance(record, Mapping):
+        return CalibrationEvidenceReport((_check("record", False, type(record).__name__, "mapping"),))
     source = record.get("source", {})
     model = record.get("model", {})
     partitions = record.get("partitions", {})
@@ -75,8 +95,7 @@ def evaluate_calibration_evidence(
         _check("status", record.get("status") == "accepted", record.get("status"), "accepted"),
         _check(
             "scope",
-            isinstance(record.get("calibration_scope"), str)
-            and bool(record["calibration_scope"].strip()),
+            _declared(record.get("calibration_scope")),
             record.get("calibration_scope"),
             "nonempty explicit scope",
         ),
@@ -87,21 +106,19 @@ def evaluate_calibration_evidence(
         (
             _check(
                 "source.kind",
-                source_mapping.get("kind") in {"experiment", "published_experiment"},
+                source_mapping.get("kind") in ("experiment", "published_experiment"),
                 source_mapping.get("kind"),
                 ["experiment", "published_experiment"],
             ),
             _check(
                 "source.identifier",
-                isinstance(source_mapping.get("identifier"), str)
-                and bool(source_mapping["identifier"].strip()),
+                _declared(source_mapping.get("identifier")),
                 source_mapping.get("identifier"),
                 "DOI, repository record, or stable publication URL",
             ),
             _check(
                 "source.license",
-                isinstance(source_mapping.get("license"), str)
-                and bool(source_mapping["license"].strip()),
+                _declared(source_mapping.get("license")),
                 source_mapping.get("license"),
                 "declared reuse terms",
             ),
@@ -115,11 +132,11 @@ def evaluate_calibration_evidence(
             _check(
                 "model.identity",
                 all(
-                    isinstance(model_mapping.get(name), str)
-                    and bool(model_mapping[name].strip())
+                    _declared(model_mapping.get(name))
                     for name in ("architecture", "revision", "weights_sha256")
                 )
-                and bool(_SHA256.fullmatch(str(model_mapping.get("weights_sha256", "")))),
+                and model_mapping["revision"].casefold() not in ("head", "main", "master", "latest")
+                and bool(_SHA256.fullmatch(model_mapping["weights_sha256"])),
                 dict(model_mapping),
                 "architecture, immutable revision, and weights SHA-256",
             ),
@@ -130,7 +147,7 @@ def evaluate_calibration_evidence(
             "calibration_objective",
             isinstance(objective, Mapping)
             and all(
-                isinstance(objective.get(name), str) and bool(objective[name].strip())
+                _declared(objective.get(name))
                 for name in ("name", "loss", "weighting")
             ),
             dict(objective) if isinstance(objective, Mapping) else objective,
@@ -145,7 +162,7 @@ def evaluate_calibration_evidence(
         valid = (
             isinstance(values, list)
             and bool(values)
-            and all(isinstance(value, str) and value for value in values)
+            and all(_declared(value) for value in values)
             and len(values) == len(set(values))
         )
         sets[name] = set(values) if valid else set()
@@ -163,7 +180,7 @@ def evaluate_calibration_evidence(
             "units",
             isinstance(units, Mapping)
             and bool(units)
-            and all(isinstance(key, str) and isinstance(value, str) for key, value in units.items()),
+            and all(_declared(key) and _declared(value) for key, value in units.items()),
             dict(units) if isinstance(units, Mapping) else units,
             "nonempty quantity-to-unit mapping",
         )
@@ -179,25 +196,21 @@ def evaluate_calibration_evidence(
             name = metric.get("name")
             unit = metric.get("unit")
             sample_count = metric.get("sample_count")
-            finite = isinstance(value, (int, float)) and math.isfinite(float(value))
-            finite_maximum = isinstance(maximum, (int, float)) and math.isfinite(
-                float(maximum)
-            )
             checks.append(
                 _check(
                     f"metric.{index}.{metric.get('name', 'unnamed')}",
-                    isinstance(name, str)
-                    and bool(name.strip())
-                    and isinstance(unit, str)
-                    and bool(unit.strip())
+                    _declared(name)
+                    and _declared(unit)
                     and isinstance(sample_count, int)
+                    and not isinstance(sample_count, bool)
                     and sample_count > 0
-                    and finite
-                    and finite_maximum
-                    and float(value) <= float(maximum),
+                    and _error(value)
+                    and _error(maximum)
+                    and value <= maximum,
                     value,
                     {
                         "maximum": maximum,
+                        "minimum": 0,
                         "partition": "held_out",
                         "unit": unit,
                         "minimum_sample_count": 1,

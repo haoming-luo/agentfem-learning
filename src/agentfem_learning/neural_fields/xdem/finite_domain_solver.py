@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from agentfem import fracture
 
+from ._quality import energy_errors
 from .cut_domain import straight_crack_cut_quadrature
 from .finite_domain import (
     PointDisplacementCondition2D,
@@ -266,13 +267,18 @@ _ADDITIVE_JUMP_REPRESENTATION = "additive_jump"
 _PUBLISHED_CRACK_COORDINATE_REPRESENTATION = "published_crack_coordinate"
 _BOUNDED_SHEET_COORDINATE_REPRESENTATION = "bounded_sheet_coordinate"
 _RIEMANN_SHEET_COORDINATE_REPRESENTATION = "riemann_sheet_coordinate"
+_LOCAL_SHEET = "localized_sheet_gradient"
+_ELASTIC_SHEET = "elastic_sheet_potentials"
 _SUPPORTED_REPRESENTATIONS = {
+    _ELASTIC_SHEET,
+    _LOCAL_SHEET,
     _ADDITIVE_JUMP_REPRESENTATION,
     _PUBLISHED_CRACK_COORDINATE_REPRESENTATION,
     _BOUNDED_SHEET_COORDINATE_REPRESENTATION,
     _RIEMANN_SHEET_COORDINATE_REPRESENTATION,
 }
 _CRACK_COORDINATE_REPRESENTATIONS = {
+    _LOCAL_SHEET,
     _PUBLISHED_CRACK_COORDINATE_REPRESENTATION,
     _BOUNDED_SHEET_COORDINATE_REPRESENTATION,
     _RIEMANN_SHEET_COORDINATE_REPRESENTATION,
@@ -434,7 +440,17 @@ class FiniteDomainVectorNetwork(torch.nn.Module):
                 dtype=dtype,
             )
         )
-        if self.representation_family == _RIEMANN_SHEET_COORDINATE_REPRESENTATION:
+        if self.representation_family == _ELASTIC_SHEET:
+            if not bool(self.crack_has_two_active_tips.all()):
+                raise ValueError("Elastic sheet potentials require two active tips per crack.")
+            # Each power contributes one opening and one sliding amplitude.
+            order = problem.metadata.get("sheet_order", 2)
+            self.tip_amplitudes = torch.nn.Parameter(
+                torch.zeros((len(problem.cracks.cracks), order, 2), dtype=dtype)
+            )
+        if self.representation_family == _LOCAL_SHEET:
+            input_width = 2 + 4 * len(problem.cracks.cracks)
+        elif self.representation_family == _RIEMANN_SHEET_COORDINATE_REPRESENTATION:
             input_width = 2 + 2 * len(problem.cracks.cracks)
         elif self.representation_family in _CRACK_COORDINATE_REPRESENTATIONS:
             input_width = 2 + len(problem.cracks.cracks)
@@ -476,6 +492,32 @@ class FiniteDomainVectorNetwork(torch.nn.Module):
                 "all four rectangular boundaries."
             )
         self.spatial_boundary = spatial[0] if spatial else None
+        self.mirror_y = problem.metadata.get("mirror_y", False)
+        if not isinstance(self.mirror_y, bool):
+            raise TypeError("mirror_y must be a boolean.")
+        if self.mirror_y:
+            self._validate_y_reflection()
+
+    def _validate_y_reflection(self):
+        """Restrict the projection to self-balanced, normal traction pairs."""
+        problem = self.problem
+        _, _, ymin, ymax = problem.domain.bounds
+        mid = 0.5 * (ymin + ymax)
+        if not self.has_hard_point_gauge or any(
+            c.start[1] != mid or c.end[1] != mid for c in problem.cracks.cracks
+        ):
+            raise ValueError("mirror_y requires midline cracks and exact rigid gauges.")
+        loads = {}
+        for bc in problem.conditions:
+            if isinstance(bc, PointDisplacementCondition2D):
+                continue
+            if getattr(bc, "kind", None) != "traction" or bc.boundary in loads:
+                raise ValueError("mirror_y requires paired normal tractions only.")
+            loads[bc.boundary] = bc.value
+        for lo, hi, normal in (("bottom", "top", 1), ("left", "right", 0)):
+            a, b = (loads.get(side, (0.0, 0.0)) for side in (lo, hi))
+            if a[1-normal] or b[1-normal] or a[normal] != -b[normal]:
+                raise ValueError("mirror_y requires paired normal tractions only.")
 
     @property
     def has_hard_point_gauge(self) -> bool:
@@ -607,8 +649,73 @@ class FiniteDomainVectorNetwork(torch.nn.Module):
         )
         return normalized.reshape(len(coordinates), -1)
 
+    def localized_sheet_gradient(self, coordinates):
+        """Decaying branch perturbation and its normal-distance weighted derivative.
+
+        Subtract the linear far-field before learning so the network need
+        not cancel an O(domain/crack) feature to represent a local defect.
+        All coefficients are learned, with no reference stresses or SIFs.
+        """
+        relative = coordinates[:, None, :] - self.crack_centers[None, :, :]
+        x = 2 * (relative * self.crack_tangents).sum(-1) / self.crack_lengths
+        y = 2 * (relative * self.crack_normals).sum(-1) / self.crack_lengths
+        z = torch.complex(x, y)
+        root = torch.sqrt(z - 1) * torch.sqrt(z + 1)
+        if torch.any(root == 0):
+            raise ValueError("Evaluate the sheet gradient away from crack tips.")
+        difference = root - z
+        slope = y * (z / root - 1)
+        return torch.stack((difference.real, difference.imag, slope.real, slope.imag),
+                           dim=-1).flatten(1)
+
+    def elastic_sheet_displacement(self, coordinates):
+        """Plane elasticity basis from analytic finite-segment potentials.
+
+        For F=u+i v analytic away from the cut, Cauchy-Riemann identities
+        cancel the Navier residual of each vector basis. F and F² allow
+        different end strengths. No stress, symmetry or SIF is hard coded.
+        """
+        material = self.problem.material.summary()
+        nu = float(material["poisson_ratio"])
+        kappa = (3 - nu) / (1 + nu) if material["assumption"] == "plane_stress" else 3 - 4*nu
+        alpha, beta = (kappa - 1)/2, (kappa + 1)/2
+        relative = coordinates[:, None, :] - self.crack_centers
+        x = 2 * (relative * self.crack_tangents).sum(-1) / self.crack_lengths
+        y = 2 * (relative * self.crack_normals).sum(-1) / self.crack_lengths
+        z = torch.complex(x, y)
+        root = torch.sqrt(z - 1) * torch.sqrt(z + 1)
+        if torch.any(root == 0):
+            raise ValueError("Evaluate the elastic potential away from crack tips.")
+        f = -1 / (root + z)
+        df = -f / root
+        # Integer products avoid complex log branch cuts and keep the old
+        # two-power checkpoint layout. Each derivative is n F^(n-1) F'.
+        powers, derivatives = [f], [df]
+        for n in range(2, self.tip_amplitudes.shape[1] + 1):
+            derivatives.append(n * powers[-1] * df)
+            powers.append(f.square() if n == 2 else powers[-1] * f)
+        basis = torch.stack(powers, dim=-1)
+        slope = y[..., None] * torch.stack(derivatives, dim=-1)
+        opening, sliding = self.tip_amplitudes.unbind(dim=-1)
+        tangential = opening * (alpha*basis.real - slope.imag) + sliding * (
+            beta*basis.imag + slope.real
+        )
+        normal = opening * (beta*basis.imag - slope.real) + sliding * (
+            -alpha*basis.real - slope.imag
+        )
+        scale = (1 + nu) * 0.5 * self.crack_lengths / (2 * self.domain_half_span.max())
+        return self.displacement_scale * (
+            (scale * tangential.sum(-1)) @ self.crack_tangents
+            + (scale * normal.sum(-1)) @ self.crack_normals
+        )
+
     def crack_features(self, coordinates: torch.Tensor) -> torch.Tensor:
         """Return the crack coordinates used by the selected representation."""
+        if self.representation_family == _ELASTIC_SHEET:
+            # The potential is additive, not an input to the regular MLP.
+            return coordinates[:, :0]
+        if self.representation_family == _LOCAL_SHEET:
+            return self.localized_sheet_gradient(coordinates)
 
         if self.representation_family == _PUBLISHED_CRACK_COORDINATE_REPRESENTATION:
             return self.published_crack_coordinates(coordinates)
@@ -656,6 +763,8 @@ class FiniteDomainVectorNetwork(torch.nn.Module):
         return selected.square() * (3.0 - 2.0 * selected)
 
     def tip_enrichment(self, coordinates: torch.Tensor) -> torch.Tensor:
+        if self.representation_family == _ELASTIC_SHEET:
+            raise ValueError("Segment potentials replace the separate Williams tip basis.")
         enriched = torch.zeros(
             (len(coordinates), 2), dtype=coordinates.dtype, device=coordinates.device
         )
@@ -704,7 +813,23 @@ class FiniteDomainVectorNetwork(torch.nn.Module):
         number.
         """
 
+        if not self.mirror_y:
+            return self._unprojected_components(coordinates)
+        # Project displacement before imposing the zero-strain rigid gauge.
+        # Neither stresses nor the extracted mode-II intensity are overwritten.
+        reflection = coordinates.new_tensor((1.0, -1.0))
+        reflected = self.domain_center + (coordinates - self.domain_center) * reflection
+        pairs = self._unprojected_components(torch.cat((coordinates, reflected)))
+        n = len(coordinates)
+        return {key: 0.5 * (u[:n] + u[n:] * reflection) for key, u in pairs.items()}
+
+    def _unprojected_components(self, coordinates):
         normalized = (coordinates - self.domain_center) / self.domain_half_span
+        if self.representation_family == _ELASTIC_SHEET:
+            return {
+                "regular_network": self.displacement_scale * self.regular_network(normalized),
+                "elastic_sheet": self.elastic_sheet_displacement(coordinates),
+            }
         crack_features = self.crack_features(coordinates)
         if self.representation_family in _CRACK_COORDINATE_REPRESENTATIONS:
             neural = self.regular_network(
@@ -950,6 +1075,15 @@ def train_finite_domain(
         dtype=dtype,
         device=device,
     )
+    if len({
+        training_topology.fingerprint,
+        validation_topology.fingerprint,
+        refined_topology.fingerprint,
+    }) != 3:
+        raise ValueError(
+            "Duplicate cut-domain quadrature grids; increase domain_samples "
+            "or choose distinct training, validation and refinement rules."
+        )
     boundary_count = next(
         (
             int(item.count)
@@ -965,8 +1099,15 @@ def train_finite_domain(
         problem, count=boundary_count, dtype=dtype, device=device
     )
     energy_scale = parameters["young_modulus"] * displacement_scale**2
+    # Twice as many midpoint samples on each face: disjoint from the
+    # verification midpoints even when the per-crack minimum is active.
+    if options.crack_face_penalty:
+        training_faces = _crack_face_data(
+            problem, count=2 * len(crack_face_data[0][0]) * len(problem.cracks.cracks),
+            dtype=dtype, device=device,
+        )
 
-    def objective(quadrature, *, create_graph, consistency_weight=0.0):
+    def objective(quadrature, *, create_graph):
         points, weights = quadrature
         displacement = model(points)
         _, _, density = _elastic_state(
@@ -974,37 +1115,17 @@ def train_finite_domain(
         )
         internal = torch.sum(weights * density)
         external, condition_error = _boundary_terms(model, boundary_data)
-        if consistency_weight > 0.0:
-            crack_face_error = _crack_face_traction_error(
-                model, crack_face_data, parameters, create_graph=create_graph
-            )
-            equilibrium_points = points[: min(256, max(32, len(points) // 8))]
-            equilibrium_error = _equilibrium_error(
-                model, equilibrium_points, parameters, create_graph=create_graph
-            )
-        else:
-            crack_face_error = torch.zeros_like(internal)
-            equilibrium_error = torch.zeros_like(internal)
+
         total = internal - external
         selected = total / energy_scale + options.boundary_penalty * condition_error / (
             displacement_scale * displacement_scale
         )
-        if consistency_weight > 0.0:
-            stress_scale_squared = parameters["stress_scale"] ** 2
-            selected = selected + consistency_weight * (
-                crack_face_error / stress_scale_squared
-                + equilibrium_error
-                * parameters["length_scale"] ** 2
-                / stress_scale_squared
+        if options.crack_face_penalty and quadrature is training_quadrature and create_graph:
+            face_loss = _crack_face_traction_error(
+                model, training_faces, parameters, create_graph=True
             )
-        return (
-            selected,
-            internal,
-            external,
-            condition_error,
-            crack_face_error,
-            equilibrium_error,
-        )
+            selected = selected + options.crack_face_penalty * face_loss / parameters["stress_scale"]**2
+        return selected, internal, external, condition_error
 
     epochs: list[float] = []
     losses: list[float] = []
@@ -1021,7 +1142,7 @@ def train_finite_domain(
     )
     for epoch in range(1, options.adam_epochs + 1):
         optimizer.zero_grad(set_to_none=True)
-        loss, _, _, _, _, _ = objective(
+        loss, _, _, _ = objective(
             training_quadrature,
             create_graph=True,
         )
@@ -1030,13 +1151,11 @@ def train_finite_domain(
         epochs.append(float(epoch))
         losses.append(float(loss.detach().cpu()))
         if options.progress and (epoch == 1 or epoch % 100 == 0):
-            physical_tip_k = (
-                model.tip_amplitudes.detach() * model.tip_sif_scales[:, None]
-            )
+            amplitudes = model.tip_amplitudes.detach()
             print(
                 f"[agentfem-learning.xdem] finite-domain Adam {epoch}/"
                 f"{options.adam_epochs}: loss={losses[-1]:.6e} | "
-                f"max|K_tip|={float(physical_tip_k.abs().max().cpu()):.6e}",
+                f"max|enrichment coefficient|={float(amplitudes.abs().max().cpu()):.6e}",
                 flush=True,
             )
 
@@ -1052,7 +1171,7 @@ def train_finite_domain(
 
             def closure():
                 optimizer_lbfgs.zero_grad(set_to_none=True)
-                selected, _, _, _, _, _ = objective(
+                selected, _, _, _ = objective(
                     training_quadrature,
                     create_graph=True,
                 )
@@ -1060,7 +1179,7 @@ def train_finite_domain(
                 return selected
 
             optimizer_lbfgs.step(closure)
-            selected, _, _, _, _, _ = objective(
+            selected, _, _, _ = objective(
                 training_quadrature,
                 create_graph=True,
             )
@@ -1070,14 +1189,12 @@ def train_finite_domain(
     evaluation = _evaluation_grid(problem, rules.validation.count, dtype=dtype, device=device)
     prediction = model(evaluation)
     _, stress, _ = _elastic_state(prediction, evaluation, parameters, create_graph=False)
-    training_values = objective(
-        training_quadrature, create_graph=False, consistency_weight=1.0
-    )
-    validation_values = objective(
-        validation_quadrature, create_graph=False, consistency_weight=1.0
-    )
-    refined_values = objective(
-        refined_quadrature, create_graph=False, consistency_weight=1.0
+    training_values = objective(training_quadrature, create_graph=False)
+    validation_values = objective(validation_quadrature, create_graph=False)
+    refined_values = objective(refined_quadrature, create_graph=False)
+    # Face points do not depend on the volume rule; evaluate them only once.
+    face_error = _crack_face_traction_error(
+        model, crack_face_data, parameters, create_graph=False
     )
     field = TorchVectorFractureField(model, parameters, dtype=dtype, device=device)
     plan = tip_integration_plan(
@@ -1116,7 +1233,10 @@ def train_finite_domain(
     component_face_errors = _crack_face_component_errors(
         model, crack_face_data, parameters
     )
+    audit = equilibrium_audit(model, validation_topology, parameters)
+    outer = outer_traction_audit(model, problem, parameters, count=boundary_count)
     metrics = {
+        "relative_outer_traction_error": outer["worst_relative_rms"],
         "training_internal_energy": float(training_values[1].detach().cpu()),
         "validation_internal_energy": float(validation_values[1].detach().cpu()),
         "refined_internal_energy": float(refined_values[1].detach().cpu()),
@@ -1125,14 +1245,12 @@ def train_finite_domain(
             torch.sqrt(validation_values[3]).detach().cpu() / displacement_scale
         ),
         "relative_crack_face_traction_error": float(
-            torch.sqrt(validation_values[4]).detach().cpu()
+            torch.sqrt(face_error).detach().cpu()
             / parameters["stress_scale"]
         ),
-        "relative_equilibrium_residual": float(
-            torch.sqrt(validation_values[5]).detach().cpu()
-            * parameters["length_scale"]
-            / parameters["stress_scale"]
-        ),
+        "relative_equilibrium_residual": max(audit["area_rms"], audit["legacy_prefix_rms"]),
+        "area_equilibrium_residual": audit["area_rms"],
+        "prefix_equilibrium_residual": audit["legacy_prefix_rms"],
         "validation_refinement_energy_gap": float(energy_gap),
         "maximum_stress_intensity_path_variation": float(
             max(item.path_variation for item in reports.reports)
@@ -1174,6 +1292,7 @@ def train_finite_domain(
             )
         ),
     }
+    metrics.update(energy_errors(problem, metrics))
     metrics.update(
         {
             f"relative_crack_face_traction_{name}": float(
@@ -1202,6 +1321,8 @@ def train_finite_domain(
             "training": training_topology.summary(),
             "validation": validation_topology.summary(),
             "refinement": refined_topology.summary(),
+            "validation_equilibrium": audit,
+            "outer_traction": outer,
         },
         device=str(device),
         dtype=options.dtype,
@@ -1278,7 +1399,7 @@ def problem_from_spec(spec) -> StaticXDEMProblem2D:
                     metadata=item.get("metadata", {}),
                 )
             )
-    return static_crack_problem(
+    problem = static_crack_problem(
         domain=domain,
         material=material,
         cracks=cracks,
@@ -1286,6 +1407,9 @@ def problem_from_spec(spec) -> StaticXDEMProblem2D:
         name=summary["name"],
         metadata=summary.get("metadata", {}),
     )
+    if metadata.get("scientific_fingerprint") != problem.fingerprint:
+        raise ValueError("Finite-domain problem differs from its scientific fingerprint.")
+    return problem
 
 
 def _material_parameters(problem):
@@ -1482,6 +1606,14 @@ def _evaluation_grid(problem, count, *, dtype, device):
     xmin, xmax, ymin, ymax = problem.domain.bounds
     x = torch.linspace(xmin, xmax, side, dtype=dtype, device=device)
     y = torch.linspace(ymin, ymax, side, dtype=dtype, device=device)
+    # Inspection samples cannot evaluate a singular active tip. Move only
+    # coincident interior columns; integration and training do not use this grid.
+    for tip in problem.active_tips:
+        tx, ty = tip.point
+        if torch.any(y == ty):
+            x[1:-1] = torch.where(
+                x[1:-1] == tx, x[1:-1] + 0.125 * (x[1] - x[0]), x[1:-1]
+            )
     xx, yy = torch.meshgrid(x, y, indexing="xy")
     return torch.stack((xx.reshape(-1), yy.reshape(-1)), dim=1).detach().requires_grad_(True)
 
@@ -1514,6 +1646,52 @@ def _boundary_data(problem, *, count, dtype, device):
                 length = xmax - xmin
             selected.append((condition, torch.stack((x, y), dim=1), length))
     return tuple(selected)
+
+
+def outer_traction_audit(model, problem, parameters, *, count):
+    """Check prescribed and natural components on independent edge midpoints."""
+    if not isinstance(count, int) or count < 1:
+        raise ValueError("Expected a positive number of training edge samples.")
+    xmin, xmax, ymin, ymax = problem.domain.bounds
+    normals = {"left": (-1, 0), "right": (1, 0), "bottom": (0, -1), "top": (0, 1)}
+    sample = model.domain_center
+    fraction = (torch.arange(2 * count, dtype=sample.dtype, device=sample.device) + 0.5) / (2 * count)
+    sides = {}
+    for side, normal in normals.items():
+        free = {0, 1}
+        target = (0.0, 0.0)
+        for condition in problem.conditions:
+            if isinstance(condition, PointDisplacementCondition2D):
+                continue
+            if isinstance(condition, SpatialDisplacementCondition2D):
+                if side in condition.boundaries:
+                    free.difference_update(condition.constrained_components)
+            elif condition.boundary == side:
+                if condition.kind == "traction":
+                    target = condition.value
+                else:
+                    free.difference_update(condition.constrained_components)
+        if not free:
+            continue
+        if normal[0]:
+            x = torch.full_like(fraction, xmin if normal[0] < 0 else xmax)
+            y = ymin + fraction * (ymax - ymin)
+        else:
+            x = xmin + fraction * (xmax - xmin)
+            y = torch.full_like(fraction, ymin if normal[1] < 0 else ymax)
+        points = torch.stack((x, y), dim=1).requires_grad_(True)
+        _, stress, _ = _elastic_state(model(points), points, parameters, create_graph=False)
+        traction = stress @ sample.new_tensor(normal)
+        components = sorted(free)
+        error = (traction - sample.new_tensor(target))[:, components]
+        rms = float(error.square().sum(1).mean().sqrt().detach().cpu()) / parameters["stress_scale"]
+        if not np.isfinite(rms):
+            raise ValueError(f"Non-finite traction residual on {side}.")
+        sides[side] = {"components": components, "target": list(target), "relative_rms": rms}
+    return {
+        "count_per_side": len(fraction), "sides": sides,
+        "worst_relative_rms": max((v["relative_rms"] for v in sides.values()), default=0.0),
+    }
 
 
 def _crack_face_data(problem, *, count, dtype, device):
@@ -1574,8 +1752,8 @@ def _crack_face_component_errors(model, crack_face_data, parameters):
     }
 
 
-def _equilibrium_error(model, coordinates, parameters, *, create_graph):
-    """Mean squared strong-form residual away from enriched tip disks."""
+def _equilibrium_density(model, coordinates, parameters, *, create_graph):
+    """Squared stress divergence at each supplied interior point."""
 
     displacement = model(coordinates)
     _, stress, _ = _elastic_state(
@@ -1599,7 +1777,52 @@ def _equilibrium_error(model, coordinates, parameters, *, create_graph):
             )[0]
             divergence = divergence + derivative[:, column]
         components.append(divergence)
-    return torch.stack(components, dim=1).square().sum(dim=1).mean()
+    return torch.stack(components, dim=1).square().sum(dim=1)
+
+
+def equilibrium_audit(model, topology, parameters, *, chunk_size=512):
+    """Audit all quadrature points, retaining the original prefix as a separate diagnostic.
+
+    Domain-length normalized RMS divergence includes the tip cells. Local
+    statistics share the global stress and length scales, not the cell width.
+    """
+    if not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError("Require a positive chunk_size.")
+    sample = model.domain_center
+    scale = parameters["length_scale"] / parameters["stress_scale"]
+    values = []
+    for start in range(0, len(topology.coordinates), chunk_size):
+        points = torch.as_tensor(
+            topology.coordinates[start:start + chunk_size], dtype=sample.dtype, device=sample.device
+        ).detach().requires_grad_(True)
+        density = _equilibrium_density(model, points, parameters, create_graph=False)
+        values.append(density.detach().cpu().numpy())
+    squared = np.concatenate(values).astype(float) * scale**2
+    if not np.isfinite(squared).all():
+        raise ValueError("Non-finite stress divergence.")
+    weights = topology.weights
+    kinds = np.asarray(topology.cell_kinds)
+    total = float(weights @ squared)
+    prefix = min(256, max(32, len(squared) // 8))
+    return {
+        "quadrature": topology.fingerprint,
+        "point_count": len(squared),
+        "legacy_prefix_count": prefix,
+        "legacy_prefix_rms": float(np.sqrt(squared[:prefix].mean())),
+        "area_rms": float(np.sqrt(total / weights.sum())),
+        "maximum": float(np.sqrt(squared.max())),
+        "maximum_location": topology.coordinates[squared.argmax()].tolist(),
+        "by_kind": {
+            str(kind): {
+                "points": int(mask.sum()),
+                "area_fraction": float(weights[mask].sum() / weights.sum()),
+                "area_rms": float(np.sqrt(np.average(squared[mask], weights=weights[mask]))),
+                "residual_fraction": float(weights[mask] @ squared[mask] / total) if total else 0.0,
+            }
+            for kind in sorted(set(kinds))
+            for mask in (kinds == kind,)
+        },
+    }
 
 
 def _boundary_terms(model, boundary_data):
@@ -1662,22 +1885,37 @@ def _crack_trace(problem, *, count_per_crack: int = 64):
 
 
 def _write_discontinuous_vtu(path: Path, outcome: FiniteDomainTrainingOutcome) -> None:
-    bulk_count = len(outcome.coordinates)
-    side = round(np.sqrt(bulk_count))
-    if side * side != bulk_count:
-        raise ValueError("ParaView export requires the provider's square evaluation grid.")
+    from ._display import split_grid
+
+    problem = outcome.model.problem
+    mesh = split_grid(outcome.coordinates, problem)
+    bulk_count = len(mesh.coordinates)
+    field = TorchVectorFractureField(
+        outcome.model, _material_parameters(problem),
+        dtype=getattr(torch, outcome.dtype), device=torch.device(outcome.device),
+    )
+    # Keep original grid observations; batch only the new split-cell vertices.
+    indices = {tuple(x): i for i, x in enumerate(outcome.coordinates)}
+    selection = np.array([indices.get(tuple(x), -1) for x in mesh.sample_points])
+    extra = selection < 0
+    u, stress_xy = outcome.displacement[selection], outcome.stress[selection]
+    if extra.any():
+        u[extra] = field.displacement(mesh.sample_points[extra])
+        stress_xy[extra] = field.stress(mesh.sample_points[extra])
+    if not np.isfinite(u).all() or not np.isfinite(stress_xy).all():
+        raise ValueError("Non-finite visualization sample at a crack.")
     points_2d = np.vstack(
-        (outcome.coordinates, outcome.crack_trace_visual_coordinates)
+        (mesh.coordinates, outcome.crack_trace_visual_coordinates)
     )
     points = np.column_stack((points_2d, np.zeros(len(points_2d))))
     displacement_2d = np.vstack(
-        (outcome.displacement, outcome.crack_trace_displacement)
+        (u, outcome.crack_trace_displacement)
     )
     displacement = np.column_stack(
         (displacement_2d, np.zeros(len(displacement_2d)))
     )
     stress_2d = np.concatenate(
-        (outcome.stress, outcome.crack_trace_stress), axis=0
+        (stress_xy, outcome.crack_trace_stress), axis=0
     )
     stress = np.zeros((len(stress_2d), 9), dtype=float)
     stress[:, 0] = stress_2d[:, 0, 0]
@@ -1685,24 +1923,22 @@ def _write_discontinuous_vtu(path: Path, outcome: FiniteDomainTrainingOutcome) -
     stress[:, 3] = stress_2d[:, 1, 0]
     stress[:, 4] = stress_2d[:, 1, 1]
     crack_side = np.concatenate(
-        (np.zeros(bulk_count, dtype=int), outcome.crack_trace_side)
+        (mesh.side, outcome.crack_trace_side)
     )
     names = tuple(dict.fromkeys(str(item) for item in outcome.crack_trace_id))
     identifiers = {name: index + 1 for index, name in enumerate(names)}
     crack_id = np.concatenate(
         (
-            np.zeros(bulk_count, dtype=int),
+            mesh.crack,
             np.asarray([identifiers[str(item)] for item in outcome.crack_trace_id]),
         )
     )
 
-    cells: list[tuple[int, ...]] = []
-    types: list[int] = []
-    for j in range(side - 1):
-        for i in range(side - 1):
-            lower = j * side + i
-            cells.append((lower, lower + 1, lower + side + 1, lower + side))
-            types.append(9)  # VTK_QUAD
+    if problem.material.summary()["assumption"] == "plane_strain":
+        # Isotropic small-strain LEFM: out-of-plane strain is constrained.
+        stress[:, 8] = problem.material.poisson_ratio * (stress[:, 0] + stress[:, 4])
+    cells = list(mesh.cells)
+    types = [5 if len(cell) == 3 else 9 for cell in cells]  # VTK_TRIANGLE / VTK_QUAD
     trace_offset = bulk_count
     for name in names:
         for selected_side in (1, -1):
@@ -1731,6 +1967,10 @@ def _write_discontinuous_vtu(path: Path, outcome: FiniteDomainTrainingOutcome) -
         _write_vtk_array(stream, "Stress", stress, 9, "Float64")
         _write_vtk_array(stream, "CrackSide", crack_side, 1, "Int32")
         _write_vtk_array(stream, "CrackId", crack_id, 1, "Int32")
+        is_trace = (np.arange(len(points)) >= bulk_count).astype(np.int32)
+        _write_vtk_array(stream, "TraceSample", is_trace, 1, "Int32")
+        sample_points = np.vstack((mesh.sample_points, outcome.crack_trace_coordinates))
+        _write_vtk_array(stream, "SampleXY", sample_points, 2, "Float64")
         stream.write("      </PointData>\n")
         stream.write("      <Points>\n")
         _write_vtk_array(stream, None, points, 3, "Float64")

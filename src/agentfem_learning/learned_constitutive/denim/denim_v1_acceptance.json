@@ -65,6 +65,8 @@
   "structural_convergence_gate": {
     "schema": "agentfem-learning.denim-structural-convergence.v1",
     "problem_identity": "denim-v1-displacement-cantilever@1",
+    "mesh_levels": [[4, 1, 1], [8, 2, 2], [12, 3, 3]],
+    "increment_levels": [4, 8, 16],
     "maximum_mesh_reaction_relative_change": 0.05,
     "maximum_increment_reaction_relative_change": 0.02,
     "maximum_increment_peeq_relative_change": 0.05,

@@ -7,11 +7,20 @@ from agentfem import extensions, learning
 
 from agentfem_learning import __version__
 
-from .denim.loader import load_denim_v1
 from .provider import TORCH_CONSTITUTIVE_PROVIDER
-from .registry import register_architecture
+from .registry import register_architecture, registered_architectures
+from .torch_runtime import require_torch
 
-register_architecture("denim.v1", load_denim_v1, replace=True)
+
+def _load_reference(bundle, runtime):
+    require_torch()
+    from .denim.loader import load_denim_v1
+
+    return load_denim_v1(bundle, runtime)
+
+
+if "denim.v1" not in registered_architectures():
+    register_architecture("denim.v1", _load_reference)
 
 
 def _register(context: extensions.ExtensionContext) -> None:
@@ -20,7 +29,8 @@ def _register(context: extensions.ExtensionContext) -> None:
             name=TORCH_CONSTITUTIVE_PROVIDER.name,
             version=__version__,
             factory=TORCH_CONSTITUTIVE_PROVIDER.create,
-            architectures=("denim.v1",),
+            # Snapshot explicit registrations at extension activation.
+            architectures=registered_architectures(),
             capabilities=(
                 "stress",
                 "state",

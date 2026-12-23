@@ -17,6 +17,43 @@ framework bindings and training execution. NeuralOperator owns the
 FNO/TFNO/GINO architectures and numerical layers. A laboratory-owned model may consume the
 same core contracts without using this companion.
 
+## What does a label mean?
+
+Two fields named `vm` in Pa at the same probes need not be the same
+observable. At a neutral axis the stress tensor changes sign but its von
+Mises invariant does not. Taking the invariant before a projection can
+produce a finite value even when the exact stress is zero. Run the
+[manufactured bending control](../examples/structural_transfer/recovery_order.py)
+with a serial FEM installation. Declare the chosen operation **in order**:
+
+```python
+vm = learning.FieldEncoding(
+    "vm", "output", "Pa", representation="point_samples",
+    mesh_policy="registered_mesh_family", shape=(1, 101),
+    metadata={"kinematics": "plane_stress",
+              "processing": ["L2_P1", "sample", "von_mises"]},
+)
+```
+
+Use the same encoding in the specification and each dataset. FNO, TFNO
+and GINO compare field metadata as JSON, including processing order.
+Tuple vs list is not a change. Put timings, mesh counts and case notes in
+dataset or case metadata, not channel metadata. GINO can change the number
+of output locations across partitions without changing the observable.
+This check compares declarations, not the correctness of the extractor.
+
+Set `coordinate_system`, `coordinate_unit` and, for direct datasets,
+`parameter_units` (a name-to-unit mapping) in dataset metadata.
+Campaign supplies parameter units from its parameter space. A conflict or
+an inconsistent declaration across partitions stops training. Units
+unknown throughout stay unknown, not dimensionless (`"1"`); no automatic
+unit conversion is performed. For a registered acquisition, use the same
+declarations before buying more labels. A successful training record
+includes `metadata.data_quality.source_contract`: original dataset and
+specification fingerprints, parameter units and coordinate convention.
+The original dataset may include an automatic validation split; use
+`partition_fingerprints` for the actual training, validation and test sets.
+
 ## Current provider
 
 `agentfem-learning.neuraloperator` supports FNO and TFNO on fixed, structured
@@ -124,17 +161,57 @@ is padded.
 
 Stored case count and independent operator-input count are reported
 separately. The latter fingerprints input fields, declared parameters, input
-geometry, and output queries together. Automatic validation splitting keeps
-all exact replicas in one partition; explicit partitions with training-input
+geometry, and output queries together for GINO. For FNO/TFNO the network
+receives index-grid arrays and parameters, not coordinate annotations.
+Changing annotations alone cannot create an independent input. At fixed
+resolution, supplied grids must agree between partitions. A new resolution
+does not prove a new physical domain. All providers check component order,
+channel counts and parameter shapes across partitions.
+Automatic validation splitting keeps
+all exact replicas in one partition; explicit partitions with pairwise input
 leakage and duplicate inputs with contradictory outputs fail before training.
 This makes replicated files visible without letting them inflate validation
 evidence.
+
+### What the network actually receives
+
+Physical identity and model-input identity are separate checks. Distinct
+samples can become identical after fitting normalization on training data
+and converting to the model's precision. The second audit compares the
+actual normalized fields, expanded parameters and (for GINO) unordered
+node/feature pairs and query clouds. Training fails on a new collision,
+including within a single partition. Check
+`metadata.data_quality.model_inputs` for the dtype and unique counts.
+GINO also rejects distinct locations that round to one point and uses
+model precision for geometry-transfer claims. A new load alone does not
+make an unresolved shape change a new geometry.
+
+This provider currently accepts `dtype="float32"` only. With NeuralOperator
+2.0.0, spectral layers use complex64 buffers; setting a double default
+does not make the complete operator double precision. A float64 request
+is rejected rather than silently downcast. Rescale the physical inputs,
+review the split, or choose another provider when necessary. This restriction
+does not change the FEM solve, XDEM or constitutive provider precision.
 
 Every maintained NeuralOperator result carries an
 `operator_dataset_integrity` verification claim. It records the independent
 input count and confirms that contradictory deterministic labels and exact
 training-input replicas in evidence partitions were rejected before
 optimization.
+
+The supplied dataset and the actual fit partition need not be identical.
+For FNO, TFNO and GINO, `metadata.data_quality.partition_fingerprints`
+identifies the actual training, validation and optional test datasets
+(`null` if absent). The same split and training options enter the scientific
+inputs. Custom checks receive only the fit subset as `training_dataset`
+even on an automatic split. Use the validation dataset to select models;
+do not submit a final test dataset during candidate training.
+
+`held_out_fields.npz` contains validation fields used for checkpoint
+selection. An explicit `test_dataset` adds a separate
+`independent_test_error` claim on the worst case and output field, even
+if the resolution and geometry are unchanged. A failed independent test
+blocks acceptance irrespective of the validation score.
 
 ```python
 from agentfem_learning.neural_operators.neuraloperator import load_predictor
@@ -156,6 +233,9 @@ its stated domain is registered topology deformation. A changed independent
 output query set is reported separately as `output_query_transfer` only when
 the corresponding input geometry occurred in training. Thus a finer query grid
 is neither mislabeled as a new physical geometry nor confounded with one.
+On reload, each transfer claim must match its recorded worst-case error.
+Claims based on the independent test set must also match its score, even
+when a separate `independent_test_error` check passed.
 
 ## Evidence is not inferred from loss
 
@@ -217,8 +297,14 @@ reference fields.  The resulting claim identifies the worst case and spike
 location; it does not infer continuity from optimizer loss or from distance to
 the nearest training point.
 
-GINO's provider-owned `held_out_field_error` is conservative as well: its
-acceptance value is the maximum per-case relative L2 error.  The global,
+The FNO, TFNO and GINO providers share `held_out_field_error`. Its
+acceptance value is the maximum relative L2 across cases and output fields.
+Each field has its own denominator: metres and pascals never share a norm.
+Validation informs checkpoint selection; it is not an independent test.
+A nonzero prediction
+against an exactly zero reference has no relative score and raises an error.
+The global score is the largest field-wise global error, while case
+percentiles use the worst field in each case. The global,
 median-case, 95th-percentile, and per-output errors remain available as result
 quantities, so many easy geometries cannot hide one failed held-out geometry.
 
@@ -328,6 +414,15 @@ case iteration, quality gating, array stacking, provenance transfer, or the
 operator-schema check. Initial training campaigns and later acquisitions use
 the same adapter and therefore the same scientific contract.
 
+For a bounded follow-up use
+`adapter.acquire(campaign, training_dataset, acquisition, reserved_values=holdout_widths)`.
+It preserves the training quality gate and refuses duplicates or any proposed
+width reserved for evaluation before solving. A complete campaign input
+manifest is required; cores exposing `campaign.input_manifest()` also catch
+changed scientific inputs before execution. The result is checked again
+before merge. Declare the reserved axis explicitly: distinct case IDs alone
+cannot detect two load amplitudes on the same geometry.
+
 Independent-seed predictions can also be reduced to a provider-neutral risk
 signal with `operator_ensemble_disagreement(...)`. It reports normalized
 per-case field disagreement and can rank an unlabelled candidate pool through
@@ -339,6 +434,85 @@ FNO/TFNO remains the structured-grid route rather than a universal finite
 operator. GINO is the coordinate-aware route under the
 [geometry-informed provider contract](gino_provider_contract.md). Both remain
 experimental until their independent promotion evidence is complete.
+
+### More than one design variable
+
+Keep the Campaign plan **unlabelled**, including previously observed cases.
+Use case IDs, not array offsets. At each round:
+
+```python
+from agentfem_learning.neural_operators import campaign_acquisition_plan
+
+pool = campaign.plan(candidate_sampling)
+decision = campaign_acquisition_plan(
+    pool, training=training, pending_ids=in_flight,
+    reserved_ids=holdout, reserved_axes=("radius", "spacing"),
+    budget=12, maximum_candidates=4,
+)
+receipt = decision.summary()  # review first; this does not spend anything
+if authorized and decision.case_ids:
+    result = adapter.acquire(campaign, training, decision, output_directory=round_dir)
+    training = result.training_dataset
+```
+
+The optional axes exclude a whole **exact** group even at another load.
+Keep near-duplicates, correlated families and test labels separate upstream.
+Without scores this chooses distant eligible cases per unit cost. Optionally
+pass nonnegative `scores` (e.g. ensemble disagreement) with a versioned
+`score_source`, and positive integer `costs`; each mapping must cover **only
+and all** eligible IDs. We use the core's normalized numeric and one-hot
+categorical encoding, Euclidean distance to the nearest observed, pending
+or already chosen case, multiplied by 1 + score/max(score), divided by
+cost. Without anchors use distance 1; all-zero scores add no weight.
+Ties use ascending case ID. Distances at or below `minimum_spacing` are
+ineligible. This greedy rule is neither an optimum nor a calibrated risk.
+
+Budget is an integer allowance **after** commitments. Receipt `spent` is
+the selected charge, not actual run time or permission to launch. Reserve
+credits and coordinate competing writers outside the selector. Keep the pool,
+training set, score and cost tables. Recompute with the same inputs and
+call `decision.verify(saved_receipt)`; the fingerprint is not a signature.
+Planning alone accepts `observed_ids` instead of training; adapter execution
+requires a bound dataset and a core exposing `Campaign.input_manifest()`.
+For an end-to-end comparison see [budgeted fields](../examples/budgeted_fields/README.md).
+
+### When a cheap solve is available
+
+Distinguish a correction learned **offline** from inference that still
+needs one forward solve per new request. For the former, use
+`paired_field_differences(coarse, fine, assumption=...)` and learn a map
+to the residuals. For the latter, one small NumPy reference is:
+
+```python
+from agentfem_learning.neural_operators import CoarseFieldCorrector
+
+model = CoarseFieldCorrector.fit(
+    coarse_training, fine_anchors, feature="vm", scale=1e6,
+    rank=8, length_scale=0.5, regularization=1e-7,
+    assumption="Same geometry, traction and registered probes; only mesh h varies.",
+)
+prediction = model(new_coarse_solutions)  # one row per coarse case
+```
+
+Each input is a ScientificFieldDataset. The anchors must be an exact
+parameter subset of training, with matching coordinates and input arrays.
+Use the same coarse source at inference. The model learns a centred POD
+basis from the coarse feature, then regresses **fine minus coarse** against
+the projected features for the paired rows. Coordinates in this feature
+space are divided by the square root of field size and by `scale` (in the
+field's unit). The response adds the predicted residual to each supplied
+coarse field. Neither a fine label nor a fine solve belongs in the query.
+
+`agentfem_learning.reduced.KernelFieldRegressor` is the shared multi-output
+Gaussian ridge baseline. It expects distinct training feature vectors and
+aligned finite real fields, and rejects ill-conditioned fits. Use for small
+designs: dense fitting scales cubically in training count. No clipping or
+automatic eligibility decision. Shape agreement alone cannot prove physical
+compatibility, e.g. matching boundary conditions, stress recovery or probes
+on new geometry. Verify those in the project and keep independent checks.
+Keep input costs and query-time FEM work in the reported comparison; a
+corrected coarse solution is not a direct surrogate answer. See the
+[equal-budget tutorial](../examples/budgeted_fields/FIDELITY.md).
 
 ## Storage progression
 
@@ -360,6 +534,12 @@ not alter field semantics or trainer code.
   <https://proceedings.neurips.cc/paper/2017/hash/9ef2ed4b7fd2c810847ffa5fa85bce38-Abstract.html>
 - Multi-resolution active learning of Fourier neural operators:
   <https://proceedings.mlr.press/v238/li24k.html>
+- Survey of multifidelity methods, Peherstorfer, Willcox & Gunzburger:
+  <https://arxiv.org/abs/1806.10761>
+- Greedy sampling for regression (input diversity):
+  <https://arxiv.org/abs/1808.04245>
+- Pool-based sequential active learning for regression:
+  <https://arxiv.org/abs/1805.04735>
 - Active learning with selective PDE time-step acquisition:
   <https://proceedings.mlr.press/v267/kim25m.html>
 - Zarr chunked array specification: <https://zarr.dev/>

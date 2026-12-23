@@ -16,6 +16,7 @@ from mpi4py import MPI
 
 from agentfem_learning.learned_constitutive.denim import (
     evaluate_structural_convergence,
+    load_denim_v1_acceptance,
 )
 
 
@@ -99,11 +100,13 @@ def main() -> None:
     args = parser.parse_args()
     extensions.load_extension("agentfem-learning.learned-constitutive")
     spec = specification(args.bundle.resolve())
-    meshes = ((4, 1, 1), (8, 2, 2), (12, 3, 3))
-    increment_levels = (4, 8, 16)
+    gate = load_denim_v1_acceptance()["structural_convergence_gate"]
+    meshes = tuple(tuple(cells) for cells in gate["mesh_levels"])
+    increment_levels = gate["increment_levels"]
+    finest = increment_levels[-1]
     cases: dict[tuple[tuple[int, int, int], int], dict[str, object]] = {}
     for selected_mesh, selected_increments in (
-        *((value, 16) for value in meshes),
+        *((value, finest) for value in meshes),
         *((meshes[-1], value) for value in increment_levels[:-1]),
     ):
         key = (selected_mesh, selected_increments)
@@ -113,7 +116,7 @@ def main() -> None:
             increments=selected_increments,
         )
 
-    mesh_cases = [cases[(value, 16)] for value in meshes]
+    mesh_cases = [cases[(value, finest)] for value in meshes]
     increment_cases = [cases[(meshes[-1], value)] for value in increment_levels]
     record = {
         "schema": "agentfem-learning.denim-structural-convergence.v1",
@@ -148,7 +151,7 @@ def main() -> None:
             "full_cartesian_product": False,
             "shared_reference_case": {
                 "cells_per_axis": list(meshes[-1]),
-                "increments": 16,
+                "increments": finest,
             },
         },
     }

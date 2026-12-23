@@ -1,6 +1,9 @@
 # AgentFEM-Learning development contract
 
 - Keep AgentFEM core independent of PyTorch and XDEM-specific architectures.
+- For guarded deployment, check for agentfem.learning.predict_fields, verify
+  the saved training result and record the source of each answer. Never count
+  fallback solves as successful network predictions or mix test data into fit.
 - Add general learning semantics to AgentFEM before inventing provider-only
   synonyms.
 - Every executable provider must enter through an AgentFEM Step provider or

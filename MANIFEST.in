@@ -3,6 +3,15 @@ include CHANGELOG.md
 include CITATION.cff
 include acceptance_gate.py
 include environment.yml
-recursive-include evidence *.json *.md
-recursive-include examples *.py
-recursive-include tests *.py
+include docs/*.md
+include evidence/denim_v1/README.md
+include evidence/denim_v1/experimental_pilot.json
+include evidence/denim_v1/nonproportional_validation.json
+include evidence/denim_v1/published_deployment_validation.json
+include evidence/denim_v1/structural_convergence.json
+include examples/*.py examples/*/*.py examples/*/*.md
+include examples/learned_constitutive_denim/cyclic_patch/*.py
+include examples/learned_constitutive_denim/cyclic_patch/*.md
+include examples/learned_constitutive_denim/calibration_evidence_template.json
+include examples/xdem_project/agentfem.toml
+include tests/*.py

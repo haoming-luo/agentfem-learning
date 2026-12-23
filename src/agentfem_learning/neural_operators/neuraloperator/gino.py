@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ...training import TrainingEpoch, TrainingLedger
+from .._contracts import check_export, checked_encoding, source_contract
 from ..data_quality import (
     OperatorDatasetAudit,
     audit_operator_dataset,
@@ -22,7 +23,21 @@ from ..data_quality import (
     require_consistent_operator_labels,
     require_independent_operator_partitions,
 )
-from .api import _require_disjoint_case_ids, _resolve_device, _set_seed
+from ._precision import (
+    PrecisionAudit,
+    as_model_values,
+    check_query_resolution,
+    require_operator_precision,
+)
+from .api import (
+    _check_parameter_shapes,
+    _real_array,
+    _require_compatible_partitions,
+    _require_disjoint_case_ids,
+    _resolve_device,
+    _set_seed,
+    _validate_training_scalars,
+)
 
 
 @dataclass(frozen=True)
@@ -60,8 +75,14 @@ class GINOTrainingOptions:
     progress: bool = False
     coordinate_bounds: tuple[tuple[float, float], ...] | None = None
     neighbor_backend: str = "native"
+    output_centering: str = "channel"
 
     def __post_init__(self) -> None:
+        _validate_training_scalars(self)
+        if self.output_centering not in ("channel", "registered"):
+            raise ValueError("output_centering must be 'channel' or 'registered'.")
+        if not np.isfinite((self.input_radius, self.output_radius)).all():
+            raise ValueError("GINO neighborhood radii must be finite.")
         latent_shape = tuple(int(value) for value in self.latent_shape)
         n_modes = tuple(int(value) for value in self.n_modes)
         if not latent_shape or any(value < 2 for value in latent_shape):
@@ -97,8 +118,7 @@ class GINOTrainingOptions:
         if self.minimum_delta < 0.0 or self.relative_l2_tolerance <= 0.0:
             raise ValueError("Training tolerances must be non-negative and meaningful.")
         dtype = str(self.dtype).lower()
-        if dtype not in {"float32", "float64"}:
-            raise ValueError("dtype must be 'float32' or 'float64'.")
+        require_operator_precision(dtype)
         backend = str(self.neighbor_backend).lower().replace("-", "_")
         if backend != "native":
             raise ValueError(
@@ -140,22 +160,58 @@ class GINOTrainingOptions:
 class _PointStatistics:
     mean: np.ndarray
     scale: np.ndarray
+    registered_queries: np.ndarray | None = None
 
     @classmethod
-    def fit(cls, values: np.ndarray):
+    def fit(cls, values: np.ndarray, *, registered_queries=None):
+        if registered_queries is not None:
+            queries = np.asarray(registered_queries, dtype=float)
+            if queries.ndim != 3 or queries.shape[:2] != values.shape[:2]:
+                raise ValueError("Align each training value with a registered query.")
+            ordered = _point_order(queries)
+            canonical = np.take_along_axis(queries, ordered[..., None], axis=1)
+            chart = canonical[0]
+            _check_chart(chart)
+            if not np.all(canonical == chart):
+                raise ValueError("Registered centering requires one output query set.")
+            aligned = np.take_along_axis(values, ordered[..., None], axis=1)
+            mean = np.mean(aligned, axis=0, keepdims=True)
+            scale = np.std(aligned - mean, axis=(0, 1), keepdims=True)
+            return cls(mean, np.where(scale > 0, scale, 1.0), chart.copy())
         mean = np.mean(values, axis=(0, 1), keepdims=True)
         scale = np.std(values, axis=(0, 1), keepdims=True)
         scale = np.where(scale > np.finfo(float).eps, scale, 1.0)
         return cls(np.asarray(mean), np.asarray(scale))
 
-    def normalize(self, values: np.ndarray) -> np.ndarray:
-        return (np.asarray(values) - self.mean) / self.scale
+    def offsets(self, queries):
+        """Match means by exact physical coordinate, never by array position."""
+        if self.registered_queries is None:
+            return self.mean
+        if queries is None or queries.ndim != 3 or queries.shape[1:] != self.registered_queries.shape:
+            raise ValueError("Expected the complete registered query set.")
+        order = _point_order(queries)
+        canonical = np.take_along_axis(queries, order[..., None], axis=1)
+        if not np.all(canonical == self.registered_queries):
+            raise ValueError("Expected the original registered query coordinates.")
+        return self.mean[0, np.argsort(order, axis=1)]
 
-    def denormalize(self, values: np.ndarray) -> np.ndarray:
-        return np.asarray(values) * self.scale + self.mean
+    def normalize(self, values: np.ndarray, queries=None) -> np.ndarray:
+        return (np.asarray(values) - self.offsets(queries)) / self.scale
+
+    def denormalize(self, values: np.ndarray, queries=None) -> np.ndarray:
+        return np.asarray(values) * self.scale + self.offsets(queries)
 
     def summary(self) -> dict[str, object]:
-        return {"mean": self.mean.tolist(), "scale": self.scale.tolist()}
+        record = {"mean": self.mean.tolist(), "scale": self.scale.tolist()}
+        if self.registered_queries is not None:
+            record["registered_queries"] = self.registered_queries.tolist()
+        return record
+
+
+def _check_chart(points):
+    if (points.ndim != 2 or len(points) < 2 or not np.isfinite(points).all()
+            or not np.array_equal(np.unique(points, axis=0), points)):
+        raise ValueError("Use at least two distinct, sorted, finite registered queries.")
 
 
 @dataclass(frozen=True)
@@ -209,6 +265,7 @@ class GINOOutcome:
     train_case_ids: tuple[str, ...]
     validation_case_ids: tuple[str, ...]
     validation_dataset: object
+    training_dataset: object
     test_case_ids: tuple[str, ...] = ()
     geometry_transfer: bool = False
     output_query_transfer: bool = False
@@ -216,6 +273,7 @@ class GINOOutcome:
     def write(self, path: str | Path, *, specification, dataset) -> dict[str, Path]:
         import torch
 
+        check_export(self, specification, dataset)
         output = Path(path)
         output.mkdir(parents=True, exist_ok=True)
         state_path = output / "operator_state.pt"
@@ -234,6 +292,10 @@ class GINOOutcome:
                 "coordinate_transform": self.coordinate_transform.summary(),
                 "input_names": tuple(dataset.input_names),
                 "parameter_names": tuple(specification.parameter_inputs),
+                "parameter_shapes": {
+                    name: tuple(dataset.parameters[name].shape[1:])
+                    for name in specification.parameter_inputs
+                },
                 "output_names": tuple(dataset.output_names),
                 "input_channels": {
                     name: int(dataset.fields[name].shape[1]) for name in dataset.input_names
@@ -316,10 +378,14 @@ class GINOPredictor:
                 "Prediction fields must match the trained input names exactly; "
                 f"missing={sorted(expected - supplied)}, extra={sorted(supplied - expected)}."
             )
-        arrays = [np.asarray(fields[name], dtype=float) for name in self.input_names]
+        arrays = [_real_array(fields[name], name) for name in self.input_names]
         if not arrays or any(array.ndim != 3 for array in arrays):
             raise ValueError("Prediction inputs must use (case, channel, point) arrays.")
         case_count = arrays[0].shape[0]
+        for name, array in zip(self.input_names, arrays, strict=True):
+            if not array.size or array.shape[1] != self.record["input_channels"][name]:
+                raise ValueError(f"Unexpected channel count or empty field for {name}.")
+        _check_parameter_shapes(self.record, parameters)
         input_coordinates = _broadcast_coordinates(
             _as_case_coordinates(input_geometry, "input_geometry"), case_count
         )
@@ -335,6 +401,8 @@ class GINOPredictor:
             "output_queries",
         )
         output_coordinates = _broadcast_coordinates(output_coordinates, case_count)
+        # Reject an unknown chart before graph construction or a network call.
+        offsets = self.output_statistics.offsets(output_coordinates)
         expected_dimension = int(self.record["model_configuration"]["gno_coord_dim"])
         if (
             input_coordinates.shape[-1] != expected_dimension
@@ -345,6 +413,9 @@ class GINOPredictor:
             )
         normalized_input = self.coordinate_transform.normalize(input_coordinates)
         normalized_output = self.coordinate_transform.normalize(output_coordinates)
+        dtype_name = self.record["model_configuration"].get("dtype", "float32")
+        check_query_resolution(normalized_input, dtype_name, "nodes")
+        check_query_resolution(normalized_output, dtype_name, "queries")
         geometry = self.record["geometry_configuration"]
         _validate_neighborhood_coverage(
             normalized_input,
@@ -367,9 +438,11 @@ class GINOPredictor:
             normalized_output,
             latent_shape=tuple(self.record["geometry_configuration"]["latent_shape"]),
             device=self.device,
-            dtype_name=self.record["model_configuration"].get("dtype", "float32"),
+            dtype_name=dtype_name,
         )
-        physical = self.output_statistics.denormalize(predictions)
+        physical = predictions * self.output_statistics.scale + offsets
+        if not np.isfinite(physical).all():
+            raise ValueError("Non-finite operator prediction.")
         return _split_point_outputs(
             physical,
             self.output_names,
@@ -397,32 +470,33 @@ def train_gino(
         ) from exc
 
     _validate_gino_contract(specification, dataset, options)
+    for field in (*specification.inputs, *specification.outputs):
+        # The signature describes the fitting grid. Independent validation
+        # and test queries may have different counts, not different channels.
+        if field.shape is not None and field.shape != dataset.fields[field.name].shape[1:]:
+            raise ValueError(f"GINO field {field.name!r} does not match its training shape.")
     if validation_dataset is None:
         complete_audit = _audit_gino_dataset(specification, dataset, options)
-        require_consistent_operator_labels(
-            complete_audit, partition="dataset", provider="GINO"
-        )
+        require_consistent_operator_labels(complete_audit, partition="dataset", provider="GINO")
         training_indices, validation_indices = grouped_validation_indices(
             complete_audit.input_fingerprints,
             validation_fraction=options.validation_fraction,
             seed=options.seed,
         )
         training = dataset.subset(training_indices, name=f"{dataset.name}_train")
-        validation = dataset.subset(
-            validation_indices, name=f"{dataset.name}_validation"
-        )
+        validation = dataset.subset(validation_indices, name=f"{dataset.name}_validation")
     else:
         training, validation = dataset, validation_dataset
         _validate_gino_contract(specification, validation, options)
     if test_dataset is not None:
         _validate_gino_contract(specification, test_dataset, options)
     _require_disjoint_case_ids(training, validation, test_dataset)
+    _require_compatible_partitions(specification, training, validation, test_dataset)
+    source = source_contract(specification, dataset, validation, test_dataset)
 
     training_audit = _audit_gino_dataset(specification, training, options)
     validation_audit = _audit_gino_dataset(specification, validation, options)
-    require_consistent_operator_labels(
-        training_audit, partition="training", provider="GINO"
-    )
+    require_consistent_operator_labels(training_audit, partition="training", provider="GINO")
     require_consistent_operator_labels(
         validation_audit, partition="validation", provider="GINO"
     )
@@ -435,6 +509,10 @@ def train_gino(
         require_consistent_operator_labels(test_audit, partition="test", provider="GINO")
         require_independent_operator_partitions(
             training_audit, test_audit, right_name="test", provider="GINO"
+        )
+        require_independent_operator_partitions(
+            validation_audit, test_audit, left_name="validation",
+            right_name="test", provider="GINO",
         )
 
     x_train, y_train, input_train, output_train = _point_data(specification, training, options)
@@ -449,9 +527,14 @@ def train_gino(
         )
     transform = _CoordinateTransform.fit((input_train, output_train), options.coordinate_bounds)
     input_statistics = _PointStatistics.fit(x_train)
-    output_statistics = _PointStatistics.fit(y_train)
+    registered = options.output_centering == "registered"
+    if registered and "output_query_transfer" in specification.required_checks:
+        raise ValueError("Registered centering cannot support output_query_transfer.")
+    output_statistics = _PointStatistics.fit(
+        y_train, registered_queries=output_train if registered else None
+    )
     x_train = input_statistics.normalize(x_train)
-    y_train = output_statistics.normalize(y_train)
+    y_train = output_statistics.normalize(y_train, output_train)
     input_train = transform.normalize(input_train)
     output_train = transform.normalize(output_train)
     _validate_neighborhood_coverage(
@@ -462,9 +545,24 @@ def train_gino(
         output_radius=options.output_radius,
         label="training",
     )
+    precision = PrecisionAudit(options.dtype)
+    precision.add("training", training_audit, x_train, nodes=input_train, queries=output_train)
+    val_nodes = transform.normalize(input_validation)
+    val_queries = transform.normalize(output_validation)
+    val_features = input_statistics.normalize(x_validation)
+    val_labels = output_statistics.normalize(y_validation, output_validation)
+    del x_validation, y_validation
+    precision.add(
+        "validation", validation_audit, val_features,
+        nodes=val_nodes, queries=val_queries,
+    )
+    # These are immutable for all optimization epochs.
+    val_features = as_model_values(val_features, options.dtype, "validation features")
+    val_nodes = as_model_values(val_nodes, options.dtype, "validation nodes")
+    val_queries = as_model_values(val_queries, options.dtype, "validation queries")
     _validate_neighborhood_coverage(
-        transform.normalize(input_validation),
-        transform.normalize(output_validation),
+        val_nodes,
+        val_queries,
         latent_shape=options.latent_shape,
         input_radius=options.input_radius,
         output_radius=options.output_radius,
@@ -472,9 +570,15 @@ def train_gino(
     )
     test_geometry = None
     if test_dataset is not None:
-        _, _, test_input, test_output = _point_data(specification, test_dataset, options)
+        test_features, test_input, test_output = _point_inputs(specification, test_dataset, options)
+        output_statistics.offsets(test_output)
         normalized_test_input = transform.normalize(test_input)
         normalized_test_output = transform.normalize(test_output)
+        precision.add(
+            "test", test_audit, input_statistics.normalize(test_features),
+            nodes=normalized_test_input, queries=normalized_test_output,
+        )
+        del test_features
         _validate_neighborhood_coverage(
             normalized_test_input,
             normalized_test_output,
@@ -580,15 +684,15 @@ def train_gino(
 
         validation_prediction = _predict_arrays(
             model,
-            input_statistics.normalize(x_validation),
-            transform.normalize(input_validation),
-            transform.normalize(output_validation),
+            val_features,
+            val_nodes,
+            val_queries,
             latent_shape=options.latent_shape,
             device=device,
             dtype_name=options.dtype,
         )
         validation_loss = float(
-            np.mean((validation_prediction - output_statistics.normalize(y_validation)) ** 2)
+            np.mean((validation_prediction - val_labels) ** 2)
         )
         improved = ledger.append(
             TrainingEpoch(
@@ -630,18 +734,20 @@ def train_gino(
     )
     metrics["validation_permutation_relative_l2_error"] = _permutation_consistency_error(
         model,
-        input_statistics.normalize(x_validation),
-        transform.normalize(input_validation),
-        transform.normalize(output_validation),
+        val_features,
+        val_nodes,
+        val_queries,
         output_statistics,
+        physical_queries=output_validation,
         latent_shape=options.latent_shape,
         device=device,
         dtype_name=options.dtype,
     )
-    train_fingerprints = set(_coordinate_fingerprints(input_train))
-    validation_fingerprints = set(
-        _coordinate_fingerprints(transform.normalize(input_validation))
-    )
+    def fingerprints(values):
+        return _coordinate_fingerprints(values.astype(options.dtype, copy=False))
+
+    train_fingerprints = set(fingerprints(input_train))
+    validation_fingerprints = set(fingerprints(val_nodes))
     geometry_transfer = bool(validation_fingerprints - train_fingerprints) and not bool(
         validation_fingerprints.intersection(train_fingerprints)
     )
@@ -662,17 +768,24 @@ def train_gino(
         metrics.update(test_metrics)
         test_case_ids = test_dataset.case_ids
         assert test_geometry is not None
-        test_fingerprints = set(_coordinate_fingerprints(test_geometry[0]))
+        test_fingerprints = set(fingerprints(test_geometry[0]))
         if not test_fingerprints.intersection(train_fingerprints):
             geometry_transfer = True
             metrics["geometry_transfer_relative_l2_error"] = metrics["test_relative_l2_error"]
             metrics["geometry_transfer_maximum_case_relative_l2_error"] = metrics[
                 "test_maximum_case_relative_l2_error"
             ]
-        train_geometry_pairs = set(_geometry_groups(input_train, output_train))
-        test_geometry_pairs = set(_geometry_groups(*test_geometry))
-        output_query_transfer = test_fingerprints.issubset(train_fingerprints) and bool(
-            test_geometry_pairs - train_geometry_pairs
+        train_geometry_pairs = set(zip(
+            fingerprints(input_train), fingerprints(output_train),
+            strict=True,
+        ))
+        test_geometry_pairs = set(zip(
+            fingerprints(test_geometry[0]),
+            fingerprints(test_geometry[1]), strict=True,
+        ))
+        output_query_transfer = (
+            test_fingerprints.issubset(train_fingerprints)
+            and test_geometry_pairs.isdisjoint(train_geometry_pairs)
         )
         if output_query_transfer:
             metrics["output_query_transfer_relative_l2_error"] = metrics[
@@ -695,9 +808,14 @@ def train_gino(
     if test_audit is not None:
         metrics.update(operator_audit_metrics("test", test_audit))
     data_quality = {
-        "identity": (
-            "declared input fields + parameters + input geometry + output queries"
-        ),
+        "source_contract": source,
+        "model_inputs": precision.summary(),
+        "partition_fingerprints": {
+            "training": training.fingerprint,
+            "validation": validation.fingerprint,
+            "test": None if test_dataset is None else test_dataset.fingerprint,
+        },
+        "identity": ("declared input fields + parameters + input geometry + output queries"),
         "partition_policy": "exact_input_groups_are_partition_atomic",
         "conflict_tolerance": 1.0e-10,
         "training": training_audit.summary(),
@@ -719,6 +837,7 @@ def train_gino(
         "neighbor_backend": options.neighbor_backend,
         "batching": "exact_geometry_groups_with_gradient_accumulation",
         "variable_point_count": False,
+        "output_centering": options.output_centering,
     }
     return GINOOutcome(
         model=model,
@@ -735,6 +854,7 @@ def train_gino(
         train_case_ids=training.case_ids,
         validation_case_ids=validation.case_ids,
         validation_dataset=validation,
+        training_dataset=training,
         test_case_ids=test_case_ids,
         geometry_transfer=geometry_transfer,
         output_query_transfer=output_query_transfer,
@@ -742,29 +862,12 @@ def train_gino(
 
 
 def load_gino_predictor(path: str | Path, *, device: str = "cpu") -> GINOPredictor:
-    try:
-        import torch
-        from neuralop.models import GINO
-    except ImportError as exc:
-        raise ImportError("Loading GINO requires `agentfem-learning[neuraloperator]`.") from exc
-    selected_device = _resolve_device(device, torch)
-    record = torch.load(Path(path), map_location=selected_device, weights_only=True)
-    configuration = dict(record["model_configuration"])
-    architecture = configuration.pop("architecture")
-    if architecture != "gino":
-        raise ValueError(f"Expected a GINO state, received architecture={architecture!r}.")
-    dtype_name = configuration.pop("dtype", "float32")
-    dtype = torch.float64 if dtype_name == "float64" else torch.float32
-    default_dtype = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(dtype)
-        model = GINO(**configuration)
-    finally:
-        torch.set_default_dtype(default_dtype)
-    model.load_state_dict(record["state_dict"])
-    model.to(selected_device)
-    model.eval()
-    return GINOPredictor(model, record, device=selected_device)
+    from .api import load_predictor
+
+    predictor = load_predictor(path, device=device)
+    if predictor.record["model_configuration"]["architecture"] != "gino":
+        raise ValueError("Expected a GINO state.")
+    return predictor
 
 
 def _validate_gino_contract(specification, dataset, options: GINOTrainingOptions) -> None:
@@ -818,6 +921,8 @@ def _validate_gino_contract(specification, dataset, options: GINOTrainingOptions
         )
     input_arrays = [np.asarray(dataset.fields[name]) for name in expected_inputs]
     output_arrays = [np.asarray(dataset.fields[name]) for name in expected_outputs]
+    if any(array.dtype.kind not in "iuf" for array in (*input_arrays, *output_arrays)):
+        raise ValueError("GINO requires real numeric fields.")
     _validate_point_fields(
         input_arrays, dataset.case_count, input_geometry.shape[1], "GINO inputs"
     )
@@ -830,13 +935,7 @@ def _validate_gino_contract(specification, dataset, options: GINOTrainingOptions
             f"Dataset is missing operator parameters {sorted(missing_parameters)}."
         )
     for item in (*specification.inputs, *specification.outputs):
-        encoding = dataset.encoding(item.name)
-        expected = item.summary()
-        for attribute in ("role", "unit", "representation", "geometry_encoding", "mesh_policy"):
-            if encoding.get(attribute) != expected.get(attribute):
-                raise ValueError(
-                    f"Dataset field {item.name!r} disagrees with the specification for {attribute!r}."
-                )
+        encoding = checked_encoding(item, dataset)
         if encoding["mesh_policy"] != "registered_mesh_family":
             raise ValueError(
                 f"GINO field {item.name!r} must declare mesh_policy="
@@ -849,7 +948,7 @@ def _validate_gino_contract(specification, dataset, options: GINOTrainingOptions
 
 
 def _as_case_coordinates(values, name: str) -> np.ndarray:
-    array = np.asarray(values, dtype=float)
+    array = _real_array(values, name)
     if array.ndim == 2:
         array = array[None, ...]
     if array.ndim != 3 or array.shape[1] < 1 or array.shape[2] < 1:
@@ -870,19 +969,15 @@ def _validate_point_fields(arrays, case_count: int, point_count: int, label: str
         raise ValueError(f"{label} contain non-finite values.")
 
 
-def _point_data(specification, dataset, options):
+def _point_inputs(specification, dataset, options):
     input_geometry = _as_case_coordinates(
         dataset.coordinates[options.input_geometry], options.input_geometry
     )
     output_name = options.output_queries or options.input_geometry
     output_queries = _as_case_coordinates(dataset.coordinates[output_name], output_name)
     inputs = [
-        np.asarray(dataset.fields[item.name], dtype=float).transpose(0, 2, 1)
+        _real_array(dataset.fields[item.name], item.name).transpose(0, 2, 1)
         for item in specification.inputs
-    ]
-    outputs = [
-        np.asarray(dataset.fields[item.name], dtype=float).transpose(0, 2, 1)
-        for item in specification.outputs
     ]
     x = np.concatenate(inputs, axis=-1)
     parameter_values = (
@@ -891,34 +986,61 @@ def _point_data(specification, dataset, options):
         else None
     )
     x = _append_parameters(x, parameter_values, specification.parameter_inputs)
+    return x, input_geometry, output_queries
+
+
+def _point_data(specification, dataset, options):
+    x, input_geometry, output_queries = _point_inputs(specification, dataset, options)
+    outputs = [
+        _real_array(dataset.fields[item.name], item.name).transpose(0, 2, 1)
+        for item in specification.outputs
+    ]
     return x, np.concatenate(outputs, axis=-1), input_geometry, output_queries
 
 
+def _point_order(coordinates, features=()):
+    """Order by location, breaking ties by attached values, never by case ID."""
+    keys = [*np.moveaxis(coordinates, -1, 0)]
+    for values in features:
+        keys.extend(np.moveaxis(values, 1, 0))
+    return np.lexsort(tuple(reversed(keys)), axis=-1)
+
+
 def _audit_gino_dataset(specification, dataset, options) -> OperatorDatasetAudit:
-    output_name = options.output_queries or options.input_geometry
+    # Preserve the ordering used by the network. Only the audit views are
+    # sorted: input features follow nodes and labels follow query points.
+    input_name = options.input_geometry
+    output_name = options.output_queries or input_name
+    nodes = _as_case_coordinates(dataset.coordinates[input_name], input_name)
+    queries = _as_case_coordinates(dataset.coordinates[output_name], output_name)
+    sources = {item.name: np.asarray(dataset.fields[item.name]) for item in specification.inputs}
+    targets = {item.name: np.asarray(dataset.fields[item.name]) for item in specification.outputs}
+    order = _point_order(nodes, sources.values())
+    query_order = _point_order(queries)
+    ordered_queries = np.take_along_axis(queries, query_order[..., None], axis=1)
     inputs = {
-        f"field:{item.name}": np.asarray(dataset.fields[item.name])
-        for item in specification.inputs
-    }
-    inputs.update(
-        {
+        "input_coordinates": np.take_along_axis(nodes, order[..., None], axis=1),
+        "output_coordinates": ordered_queries,
+        **{
+            f"field:{name}": np.take_along_axis(values, order[:, None], axis=2)
+            for name, values in sources.items()
+        },
+        **{
             f"parameter:{name}": np.asarray(dataset.parameters[name])
             for name in specification.parameter_inputs
-        }
-    )
-    inputs[f"coordinate:{options.input_geometry}"] = np.asarray(
-        dataset.coordinates[options.input_geometry]
-    )
-    inputs[f"coordinate:{output_name}"] = np.asarray(dataset.coordinates[output_name])
-    outputs = {
-        f"field:{item.name}": np.asarray(dataset.fields[item.name])
-        for item in specification.outputs
+        },
     }
-    return audit_operator_dataset(
-        inputs=inputs,
-        outputs=outputs,
-        case_ids=dataset.case_ids,
-    )
+    outputs = {
+        f"field:{name}": np.take_along_axis(values, query_order[:, None], axis=2)
+        for name, values in targets.items()
+    }
+    repeated = np.all(np.diff(ordered_queries, axis=1) == 0, axis=-1)
+    if repeated.any() and any(
+        np.any((np.diff(values, axis=-1) != 0) & repeated[:, None])
+        for values in outputs.values()
+    ):
+        raise ValueError("Identical GINO queries cannot distinguish different output labels.")
+    return audit_operator_dataset(inputs=inputs, outputs=outputs, case_ids=dataset.case_ids)
 
 
 def _append_parameters(values, parameters, names):
@@ -941,7 +1063,9 @@ def _append_parameters(values, parameters, names):
         )
     channels = []
     for name in names:
-        array = np.asarray(parameters[name], dtype=float)
+        array = _real_array(parameters[name], name)
+        if not array.ndim or not array.size or not np.isfinite(array).all():
+            raise ValueError(f"GINO parameter {name!r} requires finite case values.")
         if array.shape[0] != values.shape[0]:
             raise ValueError(f"GINO parameter {name!r} must have {values.shape[0]} cases.")
         flattened = array.reshape(values.shape[0], -1)
@@ -966,12 +1090,16 @@ def _geometry_groups(input_geometry, output_queries):
 
 
 def _coordinate_fingerprints(coordinates) -> tuple[str, ...]:
+    # An unordered cloud has the same identity after reindexing. Do not
+    # apply this transform to _geometry_groups: tensor batching needs order.
+    clouds = np.asarray(coordinates, dtype=np.float64)
+    ordered = np.take_along_axis(clouds, _point_order(clouds)[..., None], axis=1)
+    ordered[ordered == 0] = 0.0
     fingerprints = []
-    for values in coordinates:
-        contiguous = np.ascontiguousarray(values, dtype=np.float64)
+    for values in ordered:
         digest = hashlib.sha256()
-        digest.update(str(contiguous.shape).encode("ascii"))
-        digest.update(contiguous.tobytes())
+        digest.update(str(values.shape).encode("ascii"))
+        digest.update(values.tobytes())
         fingerprints.append(digest.hexdigest())
     return tuple(fingerprints)
 
@@ -1029,12 +1157,33 @@ def _validate_neighborhood_coverage(
 
 
 def _maximum_nearest_distance(queries, sources, *, chunk_size: int = 4096) -> float:
+    """Directed coverage distance without allocating a dense point-cloud product."""
+    if chunk_size < 1 or not len(queries) or not len(sources):
+        raise ValueError("Graph coverage requires nonempty clouds and a positive chunk size.")
+    if len(queries) * len(sources) > 262144:
+        try:
+            from scipy.spatial import cKDTree
+        except ImportError:
+            pass
+        else:
+            return float(cKDTree(sources).query(queries, k=1)[0].max())
+    return _tiled_distance(queries, sources, chunk_size)
+
+
+def _tiled_distance(queries, sources, chunk_size):
+    # Also bound the source axis: the latent grid may be the smaller cloud.
+    rows = min(chunk_size, len(queries), 4096)
+    cols = max(1, 262144 // rows)
     maximum = 0.0
-    for start in range(0, len(queries), chunk_size):
-        chunk = queries[start : start + chunk_size]
-        squared = np.sum((chunk[:, None, :] - sources[None, :, :]) ** 2, axis=-1)
-        maximum = max(maximum, float(np.sqrt(np.min(squared, axis=1)).max()))
-    return maximum
+    for start in range(0, len(queries), rows):
+        block = queries[start : start + rows]
+        nearest = np.full(len(block), np.inf)
+        for offset in range(0, len(sources), cols):
+            delta = block[:, None, :] - sources[None, offset : offset + cols, :]
+            squared = np.einsum("ijk,ijk->ij", delta, delta)
+            np.minimum(nearest, squared.min(axis=1), out=nearest)
+        maximum = max(maximum, float(nearest.max()))
+    return float(np.sqrt(maximum))
 
 
 def _predict_arrays(
@@ -1042,6 +1191,9 @@ def _predict_arrays(
 ):
     import torch
 
+    x = as_model_values(x, dtype_name, "prediction features")
+    input_geometry = as_model_values(input_geometry, dtype_name, "prediction nodes")
+    output_queries = as_model_values(output_queries, dtype_name, "prediction queries")
     dtype = torch.float64 if dtype_name == "float64" else torch.float32
     latent = _latent_grid(latent_shape, torch, dtype=dtype, device=device)
     groups = _geometry_groups(input_geometry, output_queries)
@@ -1082,6 +1234,7 @@ def _permutation_consistency_error(
     output_queries,
     output_statistics,
     *,
+    physical_queries,
     latent_shape,
     device,
     dtype_name,
@@ -1112,10 +1265,11 @@ def _permutation_consistency_error(
     )
     restored = np.empty_like(permuted)
     restored[:, output_permutation, :] = permuted
-    baseline_physical = output_statistics.denormalize(baseline)
-    restored_physical = output_statistics.denormalize(restored)
-    denominator = max(float(np.linalg.norm(baseline_physical)), np.finfo(float).eps)
-    return float(np.linalg.norm(restored_physical - baseline_physical) / denominator)
+    baseline_physical = output_statistics.denormalize(baseline, physical_queries)
+    restored_physical = output_statistics.denormalize(restored, physical_queries)
+    from ._errors import _relative
+
+    return float(np.max(_relative(restored_physical, baseline_physical, axis=(0, 1))))
 
 
 def _evaluate_dataset(
@@ -1130,7 +1284,7 @@ def _evaluate_dataset(
     device,
     prefix,
 ):
-    x, y, input_geometry, output_queries = _point_data(specification, dataset, options)
+    x, input_geometry, output_queries = _point_inputs(specification, dataset, options)
     normalized = _predict_arrays(
         model,
         input_statistics.normalize(x),
@@ -1140,46 +1294,18 @@ def _evaluate_dataset(
         device=device,
         dtype_name=options.dtype,
     )
-    physical = output_statistics.denormalize(normalized)
-    denominator = max(float(np.linalg.norm(y)), np.finfo(float).eps)
-    residual = physical - y
-    case_axes = tuple(range(1, residual.ndim))
-    case_denominator = np.maximum(np.linalg.norm(y, axis=case_axes), np.finfo(float).eps)
-    case_relative_l2 = np.linalg.norm(residual, axis=case_axes) / case_denominator
-    metrics = {
-        f"{prefix}_relative_l2_error": float(np.linalg.norm(residual) / denominator),
-        f"{prefix}_maximum_case_relative_l2_error": float(np.max(case_relative_l2)),
-        f"{prefix}_median_case_relative_l2_error": float(np.median(case_relative_l2)),
-        f"{prefix}_p95_case_relative_l2_error": float(np.percentile(case_relative_l2, 95.0)),
+    physical = output_statistics.denormalize(normalized, output_queries)
+    from ._errors import field_errors
+
+    references = {
+        item.name: np.asarray(dataset.fields[item.name]) for item in specification.outputs
     }
-    start = 0
-    for item in specification.outputs:
-        channels = int(dataset.fields[item.name].shape[1])
-        stop = start + channels
-        output_residual = residual[..., start:stop]
-        output_reference = y[..., start:stop]
-        output_denominator = np.maximum(
-            np.linalg.norm(output_reference, axis=case_axes), np.finfo(float).eps
-        )
-        output_relative_l2 = (
-            np.linalg.norm(output_residual, axis=case_axes) / output_denominator
-        )
-        metrics[f"{prefix}_{item.name}_maximum_case_relative_l2_error"] = float(
-            np.max(output_relative_l2)
-        )
-        metrics[f"{prefix}_{item.name}_median_case_relative_l2_error"] = float(
-            np.median(output_relative_l2)
-        )
-        start = stop
-    return (
-        _split_point_outputs(
-            physical,
-            tuple(item.name for item in specification.outputs),
-            {item.name: dataset.fields[item.name].shape[1] for item in specification.outputs},
-        ),
-        {item.name: np.asarray(dataset.fields[item.name]) for item in specification.outputs},
-        metrics,
+    predictions = _split_point_outputs(
+        physical,
+        tuple(references),
+        {name: values.shape[1] for name, values in references.items()},
     )
+    return predictions, references, field_errors(predictions, references, prefix, per_case=True)
 
 
 def _split_point_outputs(values, names, channels):
@@ -1196,6 +1322,10 @@ def _point_statistics_from_record(record):
     return _PointStatistics(
         mean=np.asarray(record["mean"], dtype=float),
         scale=np.asarray(record["scale"], dtype=float),
+        registered_queries=(
+            None if "registered_queries" not in record
+            else np.asarray(record["registered_queries"], dtype=float)
+        ),
     )
 
 

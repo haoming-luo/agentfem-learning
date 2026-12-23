@@ -4,6 +4,8 @@ permissions:
   contents: read
 
 on:
+  schedule:
+    - cron: "17 4 * * 1"
   workflow_dispatch:
   push:
     branches: ["main"]
@@ -12,6 +14,11 @@ on:
 
 jobs:
   scientific-learning-providers:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+        core: ["main", "v0.5.2"]
     runs-on: ubuntu-latest
     env:
       UCX_TLS: tcp,sm,self
@@ -27,6 +34,7 @@ jobs:
         with:
           activate-environment: agentfem-learning-dev
           environment-file: environment.yml
+          python-version: ${{ matrix.python }}
           miniforge-version: latest
           use-mamba: true
           channels: conda-forge
@@ -34,7 +42,8 @@ jobs:
 
       - name: Build immutable core and companion wheels
         run: |
-          git clone --depth 1 https://github.com/haoming-luo/agentfem.git ../agentfem
+          git clone --branch "${{ matrix.core }}" --depth 1 https://github.com/haoming-luo/agentfem.git ../agentfem
+          python -c "import sys; assert sys.version.startswith('${{ matrix.python }}.')"
           python -m build --wheel --outdir /tmp/agentfem-core-dist ../agentfem
           python -m build --wheel --outdir /tmp/agentfem-learning-dist .
 
@@ -49,9 +58,37 @@ jobs:
           python -m ruff check src tests examples --no-cache
           python -m build --sdist
           python -m twine check dist/*
+          archives=(dist/*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          echo "AGENTFEM_LEARNING_SDIST=${archives[0]}" >> "$GITHUB_ENV"
 
       - name: Run provider and evidence tests
         run: python -m pytest
+
+      - name: Check the portable field kit when the paired core is available
+        if: matrix.core == 'main'
+        run: |
+          available=$(python -c "from agentfem import learning; print(int(hasattr(learning, 'FieldSignature')))")
+          if [ "$available" = 1 ]; then
+            AGENTFEM_REQUIRE_FIELD_KIT=1 python -m pytest -q \
+              tests/test_field_review_kit.py tests/test_budgeted_fields.py tests/test_operator_labels.py
+          else
+            echo "Base core lacks the field workbench; no field-kit acceptance."
+          fi
+
+      - name: Compare a second solver when sampled fields are available
+        if: matrix.core == 'main' && matrix.python == '3.11'
+        run: |
+          available=$(python -c "from agentfem import learning; print(int(hasattr(getattr(learning, 'FieldSignature', None), 'submit_samples')))")
+          if [ "$available" = 1 ]; then
+            python -m pip install --no-deps --only-binary=:all: scikit-fem==12.0.1
+            python -m pip install "pyvista>=0.48,<0.50" "vtk>=9.3,<10"
+            python -m pip check
+            AGENTFEM_REQUIRE_SAMPLES=1 python -m pytest -q tests/test_independent_fields.py
+            AGENTFEM_TEST_FIELD_REFERENCE=1 python -m pytest -q tests/test_release_drill.py
+          else
+            echo "Base core lacks sampled-field exchange; no solver comparison."
+          fi
 
       - name: Verify installed discovery and reference outside both repositories
         run: |
@@ -60,6 +97,8 @@ jobs:
           python "$GITHUB_WORKSPACE/examples/mode_iii_tip/case.py" --output /tmp/agentfem-learning-reference
           python "$GITHUB_WORKSPACE/examples/vector_mixed_mode_tip/case.py"
           python -m agentfem.cli extensions --load agentfem-learning.xdem --json
+          python -m agentfem.cli extensions --load agentfem-learning.neuraloperator --json
+          python -m agentfem.cli extensions --load agentfem-learning.learned-constitutive --json
           python "$GITHUB_WORKSPACE/acceptance_gate.py" \
             /tmp/agentfem-learning-reference/result.json \
             --core-wheel /tmp/agentfem-core-dist/*.whl \
@@ -68,10 +107,24 @@ jobs:
             --companion-commit "$GITHUB_SHA" \
             --report /tmp/agentfem-extension-acceptance.json
 
+      - name: Exercise an isolated XDEM project through core check, run and verify
+        if: matrix.core == 'main'
+        run: |
+          cd /tmp
+          python "$GITHUB_WORKSPACE/../agentfem/extension_gate.py" \
+            --project "$GITHUB_WORKSPACE/examples/xdem_project" \
+            --extension agentfem-learning.xdem \
+            --core-wheel /tmp/agentfem-core-dist/*.whl \
+            --extension-wheel /tmp/agentfem-learning-dist/*.whl \
+            --core-commit "$(git -C "$GITHUB_WORKSPACE/../agentfem" rev-parse HEAD)" \
+            --report /tmp/agentfem-xdem-project.json
+
       - name: Upload extension acceptance evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: agentfem-extension-acceptance
-          path: /tmp/agentfem-extension-acceptance.json
+          name: agentfem-extension-acceptance-${{ matrix.python }}-${{ matrix.core }}
+          path: |
+            /tmp/agentfem-extension-acceptance.json
+            /tmp/agentfem-xdem-project.json
           if-no-files-found: warn

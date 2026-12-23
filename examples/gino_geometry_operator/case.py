@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import ufl
 from agentfem import (
+    campaigns,
     constitutive,
     datasets,
     extensions,
@@ -20,6 +23,7 @@ from agentfem import (
 )
 from mpi4py import MPI
 
+from agentfem_learning.neural_operators import NeuralOperatorCampaignAdapter
 from agentfem_learning.neural_operators.neuraloperator import OperatorCheck
 
 
@@ -104,30 +108,58 @@ def _solve(
     )
 
 
-def build_dataset(widths, amplitudes, *, input_shape, output_shape, prefix):
-    sources, responses, input_points, output_points = [], [], [], []
-    case_ids, metadata, plate_widths = [], [], []
-    for width in widths:
-        for amplitude in amplitudes:
-            source, response, source_points, query_points, simulation = _solve(
-                width,
-                amplitude,
-                input_shape=input_shape,
-                output_shape=output_shape,
-            )
-            sources.append(source[None, :])
-            responses.append(response[None, :])
-            input_points.append(source_points)
-            output_points.append(query_points)
-            plate_widths.append(float(width))
-            case_ids.append(f"{prefix}-w-{width:.3f}-q-{amplitude:.0f}")
-            metadata.append(
-                {
-                    "width": float(width),
-                    "source_amplitude": float(amplitude),
-                    "solver_status": simulation.status,
-                }
-            )
+def build_dataset(widths, amplitudes, *, input_shape, output_shape, prefix, refine=False):
+    space = campaigns.ParameterSpace.create(
+        campaigns.RealParameter("plate_width", 0.5, 1.5, unit="m"),
+        campaigns.RealParameter("amplitude", 0.0, 2e5, unit="W/m^3"),
+    )
+    samples = {}
+
+    def evaluate(values):
+        width, amplitude = values["plate_width"], values["amplitude"]
+        source, response, points, queries, simulation = _solve(
+            width, amplitude, input_shape=input_shape, output_shape=output_shape
+        )
+        if simulation.status != "completed" or not np.isfinite(response).all():
+            raise ValueError("Heat solve failed or produced invalid temperatures.")
+        samples[width, amplitude] = datasets.FieldCaseData(
+            fields={"heat_source": source[None, :], "temperature_rise": response[None, :]},
+            coordinates={"source_points": points, "response_points": queries},
+            metadata={
+                "width": width,
+                "source_amplitude": amplitude,
+                "solver_status": simulation.status,
+            },
+        )
+        return campaigns.CaseOutcome(
+            outputs={"peak_rise": float(response.max())}, provenance={"solver": "steady_heat"}
+        )
+
+    def extract(case, outcome):
+        return samples[case.parameters["plate_width"], case.parameters["amplitude"]]
+
+    campaign = campaigns.create(
+        name=f"gino_{prefix}",
+        parameter_space=space,
+        evaluate=evaluate,
+        outputs=(datasets.Quantity("peak_rise", unit="K"),),
+        scientific_inputs={
+            "mesh": [16, 16],
+            "conductivity": 10.0,
+            "boundary": 300.0,
+            "source": "sine-v1",
+            "input_shape": input_shape,
+            "output_shape": output_shape,
+        },
+    )
+    plan = campaigns.explicit(
+        space,
+        tuple(
+            {"plate_width": width, "amplitude": amplitude}
+            for width in widths
+            for amplitude in amplitudes
+        ),
+    )
     input_count = int(np.prod(input_shape))
     output_count = int(np.prod(output_shape))
     source_encoding = learning.FieldEncoding(
@@ -137,6 +169,7 @@ def build_dataset(widths, amplitudes, *, input_shape, output_shape, prefix):
         representation="point_samples",
         shape=(1, input_count),
         mesh_policy="registered_mesh_family",
+        metadata={"processing": ("evaluate_source", "sample"), "location": "source_points"},
     )
     response_encoding = learning.FieldEncoding(
         name="temperature_rise",
@@ -145,32 +178,50 @@ def build_dataset(widths, amplitudes, *, input_shape, output_shape, prefix):
         representation="point_samples",
         shape=(1, output_count),
         mesh_policy="registered_mesh_family",
+        metadata={
+            "processing": ("sample_temperature", "subtract_reference"),
+            "reference_K": 300.0,
+            "location": "response_points",
+        },
     )
-    return (
-        datasets.ScientificFieldDataset(
-            case_ids=tuple(case_ids),
-            encodings=(source_encoding, response_encoding),
-            fields={
-                "heat_source": np.asarray(sources),
-                "temperature_rise": np.asarray(responses),
-            },
-            parameters={"plate_width": np.asarray(plate_widths)},
-            coordinates={
-                "source_points": np.asarray(input_points),
-                "response_points": np.asarray(output_points),
-            },
-            case_metadata=tuple(metadata),
-            name=f"gino_{prefix}_registered_plate_family",
-            metadata={
-                "generator": "AgentFEM steady heat transfer",
-                "topology": "registered rectangular observation grid",
-                "coordinate_system": "cartesian",
-                "coordinate_unit": "m",
-            },
+    adapter = NeuralOperatorCampaignAdapter(
+        specification=learning.NeuralOperatorSpec(
+            architecture="gino",
+            inputs=(source_encoding,),
+            outputs=(response_encoding,),
+            boundary_encoding="explicit point coordinates and isothermal exterior",
+            parameter_inputs=("plate_width",),
         ),
-        source_encoding,
-        response_encoding,
+        extract=extract,
+        coordinate_names=("source_points", "response_points"),
+        metadata={
+            "topology": "registered rectangular observation grid",
+            "coordinate_system": "cartesian",
+            "coordinate_unit": "m",
+        },
     )
+    data = adapter.assemble(campaign.run(plan))
+    # Extraction is complete. Keep the evaluator closure free of old outputs
+    # when Campaign fingerprints its scientific inputs for the next batch.
+    samples.clear()
+    if refine:
+        from agentfem_learning.neural_operators import parameter_candidate_acquisition_plan
+
+        # Follow-up experiment: bracket the independently observed failure
+        # near 0.82 without using any replay or validation label for fitting.
+        candidates = np.array([0.78, 0.81, 0.83, 0.87])
+        proposal = parameter_candidate_acquisition_plan(
+            "plate_width",
+            candidates,
+            1 / (0.01 + abs(candidates - 0.82)),
+            existing_values=widths,
+            maximum_candidates=2,
+            reason="proximity_to_known_screening_failure",
+        )
+        data = adapter.acquire(
+            campaign, data, proposal, fixed_parameters={"amplitude": 1e5}
+        ).training_dataset
+    return data, source_encoding, response_encoding
 
 
 def _analytical_temperature_check(context):
@@ -200,11 +251,32 @@ def _analytical_temperature_check(context):
     )
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("outputs/gino_geometry_operator"))
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--refine", action="store_true")
+    parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument(
+        "--device", choices=("cpu", "auto", "cuda", "mps"), default="cpu",
+        help="Pin the training device for this example (default: cpu).",
+    )
+    parser.add_argument("--input-radius", type=float, default=0.45,
+                        help="Encoder neighborhood radius in normalized coordinates.")
+    parser.add_argument("--smooth-output", action="store_true",
+                        help="Use a half-cosine decoder kernel at the same neighbor radius.")
     arguments = parser.parse_args()
+    if arguments.refine and arguments.smoke:
+        parser.error("Use full training for acquisition.")
+    output = arguments.output.expanduser().resolve()
+    if output.exists() and any(output.iterdir()):
+        parser.error("Choose an empty output directory to preserve prior evidence.")
+    return arguments
+
+
+def main(arguments=None):
+    arguments = parse_args() if arguments is None else arguments
+    start = perf_counter()
     output = arguments.output.expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     input_shape = (6, 6)
@@ -218,6 +290,7 @@ def main():
         input_shape=input_shape,
         output_shape=output_shape,
         prefix="train",
+        refine=arguments.refine,
     )
     validation, _, _ = build_dataset(
         (0.9, 1.1),
@@ -251,6 +324,7 @@ def main():
         study=studies.steady_heat_transfer(dimension=2),
         name="variable_geometry_heat_operator",
     )
+    training_start = perf_counter()
     result = model.step(
         target=specification,
         dataset=training,
@@ -264,11 +338,14 @@ def main():
         n_modes=(3, 3),
         hidden_channels=8 if arguments.smoke else 16,
         n_layers=2,
-        input_radius=0.45,
+        input_radius=arguments.input_radius,
         output_radius=0.45,
-        epochs=20 if arguments.smoke else 120,
+        output_weighting_function="half_cos" if arguments.smooth_output else None,
+        epochs=20 if arguments.smoke else 240,
+        device=arguments.device,
+        seed=arguments.seed,
         batch_size=2 if arguments.smoke else 3,
-        learning_rate=5.0e-3 if arguments.smoke else 3.0e-3,
+        learning_rate=5.0e-3 if arguments.smoke else 2.0e-3,
         patience=10 if arguments.smoke else 30,
         relative_l2_tolerance=0.25,
         check_evaluators=(
@@ -281,6 +358,16 @@ def main():
         progress=True,
         output=output / "training",
     ).solve_result()
+    print(
+        json.dumps(
+            {
+                "dataset_seconds": training_start - start,
+                "training_and_checks_seconds": perf_counter() - training_start,
+                "seed": arguments.seed,
+                "training_cases": training.case_count,
+            }
+        )
+    )
     training.write(output / "training_dataset")
     validation.write(output / "validation_dataset")
     query_test.write(output / "query_test_dataset")
@@ -289,4 +376,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    result = main(args)
+    if result.status == "completed" and args.smoke:
+        print("Smoke workflow completed; see result.json for scientific acceptance.")
+        raise SystemExit(0)
+    raise SystemExit(0 if result.verification.acceptable else 1)

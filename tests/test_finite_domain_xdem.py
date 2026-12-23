@@ -14,6 +14,7 @@ from agentfem_learning.neural_fields.xdem import (
     XDEMFiniteDomainStep,
     center_crack_domain_problem,
     center_crack_exact_solution_problem,
+    collinear_pair_reference,
     crack_opening_sif_reports,
     displacement_bc,
     finite_domain_spec,
@@ -198,6 +199,45 @@ def test_point_gauges_remove_rigid_modes_without_clamping_remote_boundaries(tmp_
         "failed",
     }
     assert result.artifacts["published_benchmark"].is_file()
+    import csv
+
+    with result.artifacts["stress_intensity_csv"].open(newline="") as stream:
+        tips = list(csv.DictReader(stream))
+    original = result.metadata["stress_intensity"]["reports"]
+    assert len(tips) == len(original) == 2
+    for row, expected in zip(tips, original, strict=True):
+        assert row["tip_id"] == expected["tip_id"]
+        assert row["tip_status"] == expected["status"]
+        assert row["stress_intensity_unit"] == expected["stress_intensity_unit"]
+        assert row["j_unit"] == expected["j_unit"]
+        for field in ("K_I", "K_II", "J", "path_variation"):
+            assert float(row[field]) == expected[field]
+    state = torch.load(tmp_path / "model_state.pt", weights_only=True, map_location="cpu")
+    assert type(state["torch_version"]) is str and state["state_dict"]
+    from agentfem_learning.neural_fields.xdem import load_finite_domain_field
+
+    restored, field = load_finite_domain_field(tmp_path / "result.json")
+    assert restored.tip_ids == single.tip_ids
+    with np.load(tmp_path / "finite_domain_field.npz") as samples:
+        coords = samples["coordinates"][:8]
+        np.testing.assert_allclose(field.displacement(coords),samples["displacement"][:8],atol=1e-12)
+    with pytest.raises(ValueError,match="seal"):
+        load_finite_domain_field(tmp_path / "result.json",expected_seal="untrusted")
+    from agentfem import provenance
+
+    from agentfem_learning.neural_fields.xdem import export_finite_domain_view
+
+    source = tmp_path / "result.json"
+    pin = provenance.verify_manifest(source).seal_id
+    derived = tmp_path / "derived.vtu"
+    with pytest.raises(ValueError, match="seal"):
+        export_finite_domain_view(source, derived, expected_seal="untrusted")
+    assert not derived.exists()
+    export_finite_domain_view(source, derived, expected_seal=pin)
+    assert derived.read_bytes() == result.artifacts["paraview_discontinuous"].read_bytes()
+    with pytest.raises(FileExistsError):
+        export_finite_domain_view(source, derived, expected_seal=pin)
+    assert provenance.verify_manifest(source).verified
 
     with pytest.raises(UnsupportedFiniteDomainError, match="outside the domain"):
         static_crack_problem(
@@ -211,6 +251,267 @@ def test_point_gauges_remove_rigid_modes_without_clamping_remote_boundaries(tmp_
                 point_displacement("rotation", (2.0, -2.0), (None, 0.0)),
             ),
         )
+
+
+def test_quadrature_variants_change_tiling_and_reject_aliases():
+    from dataclasses import replace
+
+    problem = center_crack_domain_problem(_material(), remote_stress=1.0e6)
+    options = ReferenceTrainingOptions(adam_epochs=1, lbfgs_steps=0, hidden_layers=(4,))
+    grids = set()
+    for variant in (0, 1, 2):
+        spec = finite_domain_spec(
+            problem, domain_samples=256, boundary_samples=16, quadrature_variant=variant
+        )
+        assert spec.sampling[0].seed == spec.integration.training.seed
+        outcome = train_finite_domain(spec, options)
+        grids.add(outcome.quadrature_topology["training"]["fingerprint"])
+    assert len(grids) == 3
+    for invalid in (True, 1.1, -1, 3):
+        with pytest.raises(ValueError, match="quadrature_variant"):
+            finite_domain_spec(problem, quadrature_variant=invalid)
+    rules = spec.integration
+    alias = replace(
+        rules.validation, count=rules.training.count, seed=rules.training.seed + 3
+    )
+    with pytest.raises(ValueError, match="Duplicate cut-domain"):
+        train_finite_domain(replace(spec, integration=replace(rules, validation=alias)), options)
+
+
+def test_face_penalty_changes_optimization_but_not_verification_grid():
+    problem = center_crack_domain_problem(_material(), remote_stress=1.0e6)
+    spec = finite_domain_spec(problem, domain_samples=128, boundary_samples=16)
+    def run(weight):
+        return train_finite_domain(
+            spec, ReferenceTrainingOptions(adam_epochs=2, lbfgs_steps=0, hidden_layers=(8,),
+                                           crack_face_penalty=weight)
+        )
+    plain, penalty = run(0), run(.001)
+    assert penalty.losses[0] > plain.losses[0]
+    assert np.isfinite(penalty.metrics["relative_crack_face_traction_error"])
+    with pytest.raises(ValueError, match="crack_face_penalty"):
+        ReferenceTrainingOptions(crack_face_penalty=float("nan"))
+
+
+def test_localized_sheet_decays_has_two_faces_and_differentiable_axis():
+    from dataclasses import replace
+    problem = center_crack_domain_problem(_material(), remote_stress=1e6)
+    problem = replace(problem, metadata={"neural_representation": "localized_sheet_gradient"})
+    model = FiniteDomainVectorNetwork(problem, displacement_scale=1e-3, hidden_layers=(8,))
+    points = torch.tensor([[0.,1e-8],[0.,-1e-8],[2.,0.],[10.,0.],[0.,1.]],
+                          dtype=torch.float64, requires_grad=True)
+    features = model.crack_features(points)
+    assert features.shape == (5,4)
+    assert features[0,1] > .99 and features[1,1] < -.99
+    assert abs(features[3,0]) < abs(features[2,0])
+    assert torch.isfinite(torch.autograd.grad(features.sum(),points)[0]).all()
+    with pytest.raises(ValueError, match="away from crack tips"):
+        model.crack_features(torch.tensor([[1.,0.]],dtype=torch.float64))
+
+
+@pytest.mark.parametrize("assumption", ["plane_strain", "plane_stress"])
+@pytest.mark.parametrize("order", [1, 2, 4, 8])
+def test_elastic_sheet_modes_satisfy_bulk_navier_equations(assumption, order):
+    from dataclasses import replace
+
+    from agentfem_learning.neural_fields.xdem.finite_domain_solver import (
+        _equilibrium_density,
+        _material_parameters,
+    )
+
+    problem = two_collinear_cracks_domain_problem(
+        fracture.linear_elastic_fracture_material(
+            young_modulus=1e5, poisson_ratio=0.3, assumption=assumption
+        )
+    )
+    problem = replace(problem, metadata={
+        "neural_representation": "elastic_sheet_potentials",
+        **({"sheet_order": order} if order != 2 else {}),
+    })
+    representation = finite_domain_spec(problem).representations[0]
+    assert representation.features == ("coordinates",)
+    assert representation.enrichments == ("xdem:elastic_sheet:left", "xdem:elastic_sheet:right")
+    model = FiniteDomainVectorNetwork(problem, displacement_scale=4e-4, hidden_layers=(8,))
+    assert tuple(model.tip_amplitudes.shape) == (2, order, 2)
+    points = torch.tensor(
+        [[-1.1, 0.1], [-2.0, -0.3], [0.03, 0.07], [3.1, -0.12]],
+        dtype=torch.float64, requires_grad=True,
+    )
+    for i in range(model.tip_amplitudes.numel()):
+        with torch.no_grad():
+            model.tip_amplitudes.zero_()
+            model.tip_amplitudes.view(-1)[i] = 1
+        density = _equilibrium_density(
+            model.elastic_sheet_displacement, points, _material_parameters(problem),
+            create_graph=False,
+        )
+        assert float(density.max()) < 1e-22
+
+
+def test_sheet_order_rejects_incompatible_or_ambiguous_controls():
+    from dataclasses import replace
+
+    problem = two_collinear_cracks_domain_problem(_material())
+    from types import SimpleNamespace
+
+    modified = finite_domain_spec(problem).summary()["metadata"]
+    modified["scientific_problem"]["material"]["young_modulus"] *= 2
+    with pytest.raises(ValueError, match="fingerprint"):
+        problem_from_spec(SimpleNamespace(metadata=modified))
+    with pytest.raises(ValueError, match="requires"):
+        replace(problem, metadata={"sheet_order": 3})
+    for order in [0, 9, True, 1.5, None, "2"]:
+        with pytest.raises(ValueError, match="integer"):
+            replace(problem, metadata={
+                "neural_representation": "elastic_sheet_potentials", "sheet_order": order,
+            })
+
+
+def test_replay_rejects_hidden_geometry_precision_and_training_changes():
+    from agentfem_learning.neural_fields.xdem.replay import _check_training, _restore_state
+
+    model = FiniteDomainVectorNetwork(
+        two_collinear_cracks_domain_problem(_material()), displacement_scale=4e-4, hidden_layers=(8,)
+    )
+    state = model.state_dict()
+    _restore_state(model, state)
+    original = model.tip_amplitudes.detach().clone()
+    for key, replacement in (
+        ("crack_lengths", state["crack_lengths"] * 2),
+        ("gauge_values", state["gauge_values"] + 1),
+        ("tip_amplitudes", original.float()),
+        ("tip_amplitudes", original[:1]),
+        ("tip_amplitudes", torch.full_like(original, float("nan"))),
+    ):
+        trial = {**state, "tip_amplitudes": original + 1, key: replacement}
+        with pytest.raises(ValueError, match=key):
+            _restore_state(model, trial)
+        assert torch.equal(model.tip_amplitudes, original)
+    saved = {"torch_version": "2", "training_options": {"seed": 1, "hidden_layers": (8,)}}
+    declared = {"torch_version": "2", "seed": 1, "hidden_layers": [8], "resolved_device": "cpu"}
+    _check_training(saved, declared)
+    for change in ({"seed": True}, {"seed": 2}, {"torch_version": "other"}):
+        with pytest.raises(ValueError, match="training"):
+            _check_training(saved, {**declared, **change})
+
+
+def test_bulk_audit_does_not_miss_a_residual_outside_the_first_rows():
+    from types import SimpleNamespace
+
+    from agentfem_learning.neural_fields.xdem.finite_domain_solver import equilibrium_audit
+
+    class Field:
+        domain_center = torch.zeros(2, dtype=torch.float64)
+
+        def __call__(self, xy):
+            return torch.stack((torch.relu(xy[:, 0]).square(), xy[:, 1] ** 2 * 0), dim=1)
+
+    topology = SimpleNamespace(
+        coordinates=np.array([[-1., 0.]] * 256 + [[1., 0.]] * 256),
+        weights=np.array([3.] * 256 + [1.] * 256),
+        cell_kinds=["regular"] * 256 + ["tip"] * 256, fingerprint="test",
+    )
+    params = {"young_modulus": 1., "poisson_ratio": 0., "assumption": "plane_stress",
+                  "length_scale": 1., "stress_scale": 1.}
+    report = equilibrium_audit(Field(), topology, params, chunk_size=83)
+    assert report["legacy_prefix_rms"] == 0
+    assert report["area_rms"] == pytest.approx(1)
+    assert report["by_kind"]["tip"]["residual_fraction"] == pytest.approx(1)
+
+
+def test_outer_traction_checks_loaded_and_natural_sides_separately():
+    from agentfem_learning.neural_fields.xdem.finite_domain_solver import (
+        _material_parameters,
+        outer_traction_audit,
+    )
+
+    problem = two_collinear_cracks_domain_problem(_material(), remote_stress=1e6)
+    parameters = {**_material_parameters(problem), "stress_scale": 1e6}
+    nu = parameters["poisson_ratio"]
+    scale = 1e6 * (1 + nu) / parameters["young_modulus"]
+
+    class Uniform:
+        domain_center = torch.zeros(2, dtype=torch.float64)
+
+        def __init__(self, transverse):
+            self.exx = scale * ((1 - nu) * transverse - nu)
+            self.eyy = scale * ((1 - nu) - nu * transverse)
+
+        def __call__(self, points):
+            return points * points.new_tensor([self.exx, self.eyy])
+
+    expected = outer_traction_audit(Uniform(0), problem, parameters, count=16)
+    assert expected["count_per_side"] == 32
+    assert expected["worst_relative_rms"] < 1e-12
+    spurious = outer_traction_audit(Uniform(0.6), problem, parameters, count=16)
+    assert spurious["sides"]["top"]["relative_rms"] < 1e-12
+    assert spurious["sides"]["left"]["relative_rms"] == pytest.approx(0.6)
+    assert spurious["worst_relative_rms"] == pytest.approx(0.6)
+
+    partially_fixed = static_crack_problem(
+        domain=problem.domain,
+        material=problem.material,
+        cracks=problem.cracks,
+        conditions=(
+            displacement_bc("base", "bottom", (0.0, 0.0)),
+            displacement_bc("roller", "left", (0.0, None)),
+            traction_bc("load", "top", (0.0, 1e6)),
+        ),
+        name="roller",
+    )
+    sides = outer_traction_audit(Uniform(0.6), partially_fixed, parameters, count=16)["sides"]
+    assert "bottom" not in sides
+    assert sides["left"]["components"] == [1]
+    assert sides["left"]["relative_rms"] < 1e-12
+    assert sides["right"]["relative_rms"] == pytest.approx(0.6)
+
+
+def test_midline_projection_preserves_opening_and_rejects_shear():
+    from dataclasses import replace
+
+    base = two_collinear_cracks_domain_problem(_material(), remote_stress=1e6)
+    problem = replace(base, metadata={**base.metadata, "mirror_y": True})
+    model = FiniteDomainVectorNetwork(problem, displacement_scale=1e-3, hidden_layers=(8,))
+    points = torch.tensor([[2., 1e-5], [2., -1e-5]], dtype=torch.float64)
+    raw = model._raw_displacement(points)
+    torch.testing.assert_close(raw[0], raw[1] * raw.new_tensor([1., -1.]))
+    assert abs(float(raw[0, 1].detach())) > 1e-12
+    altered = (traction_bc("top", "top", (1., 1e6)), *problem.conditions[1:])
+    with pytest.raises(ValueError, match="paired normal"):
+        FiniteDomainVectorNetwork(replace(problem, conditions=altered), displacement_scale=1e-3)
+
+
+def test_interaction_state_removes_only_rigid_gauge_and_preserves_mode_ii():
+    from agentfem_learning.neural_fields.xdem.finite_domain_solver import _material_parameters
+    from agentfem_learning.neural_fields.xdem.vector_reference import TorchVectorFractureField
+
+    problem = center_crack_domain_problem(_material(), remote_stress=1e6)
+    network = FiniteDomainVectorNetwork(problem, displacement_scale=1e-3, hidden_layers=(8,))
+    with torch.no_grad():
+        for parameter in network.parameters():
+            parameter.zero_()
+        network.tip_amplitudes[:, 1] = 0.4
+        network.gauge_values[-1] = 0.1
+    field = TorchVectorFractureField(
+        network, _material_parameters(problem), dtype=torch.float64, device=torch.device("cpu")
+    )
+    points = np.array([[0.4, 0.2], [0.9, -0.3]])
+    stress, gradient = field.interaction_state(points)
+    difference = field.displacement_gradient(points) - gradient
+    assert np.linalg.norm(difference) > 1e-4
+    np.testing.assert_allclose(difference + difference.transpose(0, 2, 1), 0, atol=1e-15)
+    np.testing.assert_allclose(stress, field.stress(points), rtol=1e-10, atol=1e-5)
+    plan = tip_integration_plan(problem.cracks, bounds=problem.domain.bounds)
+
+    def extract():
+        return stress_intensity_reports(
+            field, cracks=problem.cracks, material=problem.material, plan=plan
+        ).report("main:end").k_ii
+
+    before = extract()
+    assert abs(before) > 1.0
+    network.gauge_values[-1] = -0.1
+    assert extract() == pytest.approx(before, rel=1e-12)
 
 
 def test_westergaard_boundary_field_is_serializable_and_two_sheeted():
@@ -240,9 +541,9 @@ def test_westergaard_boundary_field_is_serializable_and_two_sheeted():
     )
     exact = network._spatial_field(traces)
     assert exact[0, 0] == pytest.approx(0.0, abs=1.0e-18)
-    assert exact[0, 1] == pytest.approx(-exact[1, 1], rel=1.0e-8)
+    assert exact[0, 1].item() == pytest.approx(-exact[1, 1].item(), rel=1.0e-8)
     assert exact[0, 1] > 0.0
-    assert exact[2, 0] == pytest.approx(-exact[3, 0], rel=1.0e-12)
+    assert exact[2, 0].item() == pytest.approx(-exact[3, 0].item(), rel=1.0e-12)
     assert exact[2, 1] == pytest.approx(0.0, abs=1.0e-18)
 
     boundary = torch.tensor(
@@ -383,7 +684,7 @@ def test_riemann_sheet_coordinate_is_double_valued_only_on_finite_crack():
     assert mapped[1, 1] == pytest.approx(-1.0, rel=1.0e-7)
     assert mapped[2, 0] == pytest.approx(np.sqrt(3.0), rel=1.0e-7)
     assert mapped[3, 0] == pytest.approx(np.sqrt(3.0), rel=1.0e-7)
-    assert mapped[2, 1] == pytest.approx(-mapped[3, 1], rel=1.0e-7)
+    assert mapped[2, 1].item() == pytest.approx(-mapped[3, 1].item(), rel=1.0e-7)
     assert abs(float(mapped[2, 1])) < 2.0e-8
     assert network.regular_network[0].in_features == 4
 
@@ -492,6 +793,27 @@ def test_xvem_public_patch_test_accepts_mixed_mode_sif(tmp_path):
     assert max(benchmark["tips"][0]["relative_errors"]) < 0.05
     assert result.metadata["capability"]["validation_class"] == "extended_patch_test"
     assert result.metadata["tip_enrichment"]["active_tip_ids"] == ("main:end",)
+    claims = {item.name: item for item in result.verification.claims}
+    assert claims["published_benchmark_acceptance"].status == "passed"
+    assert benchmark["solver_quality_checks"]["energy_refinement"]["maximum"] == 0.03
+
+    from agentfem import provenance
+
+    from agentfem_learning.neural_fields.xdem import review_finite_domain
+
+    path = tmp_path / "result.json"
+    seal = provenance.verify_manifest(path).seal_id
+    # The exact interior lifting does not optimize a free solution. Its tip
+    # checks pass but it must not acquire a verified solver status by replay.
+    assert result.verification.converged is False
+    with pytest.raises(ValueError, match="verified finite-domain"):
+        review_finite_domain(path, expected_seal=seal)
+    with pytest.raises(ValueError, match="seal"):
+        review_finite_domain(path, expected_seal=None)
+    saved = result.artifacts["paraview_discontinuous"]
+    saved.write_bytes(saved.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="seal"):
+        review_finite_domain(path, expected_seal=seal)
 
 class _LocalWilliamsField:
     """Manufactured disjoint tip neighborhoods for extractor verification."""
@@ -693,6 +1015,59 @@ def test_finite_domain_solver_runs_two_cracks_and_returns_four_tip_reports(tmp_p
     assert result.artifacts["paraview_discontinuous"].suffix == ".vtu"
 
 
+def test_two_crack_mapping_against_independent_elliptic_integrals():
+    # Crack intervals [-b,-a] and [a,b]; normalize by sqrt(pi * half_length).
+    # Integrate directly instead of reusing the tabulated target or solver.
+    a, b = 1., 3.
+    t, weights = np.polynomial.legendre.leggauss(64)
+    r = np.sqrt(a*a + (b*b-a*a)*np.sin((t+1)*np.pi/4)**2)
+    c = (weights @ r) / (weights @ (1/r))
+    inner = (c-a*a)/np.sqrt(a*(b*b-a*a))
+    outer = (b*b-c)/np.sqrt(b*(b*b-a*a))
+    expected = two_collinear_cracks_reference().expected
+    for tip in ("left:end", "right:start"):
+        assert expected[tip][0] == pytest.approx(inner, abs=5e-6)
+    for tip in ("left:start", "right:end"):
+        assert expected[tip][0] == pytest.approx(outer, abs=5e-6)
+
+
+@pytest.mark.parametrize("left,right,spacing", [(1, 1, 2), (1, 0.75, 2), (0.75, 1, 2), (1, 1.25, 1.5), (2, 0.5, 4)])
+def test_closure_moments_match_independent_elliptic_integrals(left, right, spacing):
+    # Eq. (27) of doi:10.1093/jom/ufab023; SciPy uses the squared modulus.
+    special = pytest.importorskip("scipy.special")
+    tips = np.array([spacing + right, spacing - right, -spacing + left, -spacing - left])
+    a, b, c, d = tips
+    distance = (a - c) * (b - d)
+    m = (a - b) * (c - d) / distance
+    constant = (c * d + a * b - distance * special.ellipe(m) / special.ellipk(m)) / 2
+    ref = collinear_pair_reference(left, right, spacing)
+    keys = ["right:end", "right:start", "left:end", "left:start"]
+    for name, t in zip(keys, tips, strict=True):
+        derivative = abs(np.prod(t - tips[tips != t]))
+        factor = abs(t*t - tips.sum()*t/2 + constant) * np.sqrt(2 / derivative / min(left,right))
+        assert ref.expected[name] == pytest.approx((factor, 0), abs=1e-11)
+    assert ref.summary() == collinear_pair_reference(2*left, 2*right, 2*spacing).summary()
+    problem = two_collinear_cracks_domain_problem(
+        _material(), half_crack_length=left, right_half_crack_length=right,
+        half_center_spacing=spacing, remote_stress=2.5,
+    )
+    assert problem.metadata["reference_scale"] == pytest.approx(2.5 * np.sqrt(np.pi * min(left, right)))
+    if left == right:
+        assert ref.expected["left:start"] == ref.expected["right:end"]
+        for k, target in two_collinear_cracks_reference().expected.items():
+            assert ref.expected[k] == pytest.approx(target, abs=5e-6)
+    else:
+        assert problem.metadata["reference"]["key"] == ref.key
+
+
+@pytest.mark.parametrize("bad", [0, -1, np.nan, np.inf, 3, 3.2])
+def test_collinear_pair_rejects_invalid_or_touching_geometry(bad):
+    with pytest.raises(ValueError):
+        collinear_pair_reference(1, bad, 2)
+    with pytest.raises(ValueError):
+        two_collinear_cracks_domain_problem(_material(), right_half_crack_length=bad)
+
+
 def test_published_two_crack_reference_requires_all_four_tips():
     cracks = fracture.crack_set(
         fracture.segment("left", start=(-3.0, 0.0), end=(-1.0, 0.0)),
@@ -715,3 +1090,45 @@ def test_published_two_crack_reference_requires_all_four_tips():
     comparison = reference.compare(reports)
     assert comparison["status"] == "accepted"
     assert len(comparison["tips"]) == 4
+
+
+def test_published_sif_rejects_uniform_prediction_within_per_tip_tolerance():
+    from types import SimpleNamespace
+
+    reference = two_collinear_cracks_reference()
+    rows = [
+        SimpleNamespace(tip_id=name, k_i=1.04, k_ii=0, path_variation=0, status="accepted")
+        for name in reference.expected
+    ]
+    reports = SimpleNamespace(
+        reports=rows, report=lambda tip_id: next(r for r in rows if r.tip_id == tip_id)
+    )
+    result = reference.compare(reports)
+    assert all(t["accepted"] for t in result["tips"])
+    assert not result["ordering"]["preserved"]
+    assert result["status"] == "failed"
+    for row in rows:
+        row.k_i = reference.expected[row.tip_id][0]
+    result = reference.compare(reports)
+    assert result["status"] == "accepted"
+    assert result["ordering"]["minimum_gap_ratio"] == pytest.approx(1)
+
+
+def test_published_sif_cannot_ignore_extra_tips_or_nan_second_mode():
+    from types import SimpleNamespace
+
+    reference = two_collinear_cracks_reference()
+    rows = [
+        SimpleNamespace(tip_id=name, k_i=value[0], k_ii=value[1], path_variation=0.0, status="accepted")
+        for name, value in reference.expected.items()
+    ]
+    reports = SimpleNamespace(
+        reports=rows, report=lambda tip_id: next(r for r in rows if r.tip_id == tip_id)
+    )
+    rows.append(SimpleNamespace(tip_id="other:start"))
+    with pytest.raises(ValueError, match="active tips"):
+        reference.compare(reports)
+    rows.pop()
+    rows[0].k_ii = float("nan")
+    with pytest.raises(ValueError, match="Invalid SIF"):
+        reference.compare(reports)

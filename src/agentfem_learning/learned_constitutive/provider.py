@@ -11,6 +11,10 @@ from pathlib import Path
 
 from agentfem.constitutive import SmallStrainUserMaterial
 from agentfem.learning import LearnedConstitutiveSpec
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
+
+from agentfem_learning import __version__
 
 from .artifacts import ModelBundle, ModelBundleError, load_model_bundle
 from .registry import architecture_loader
@@ -35,6 +39,20 @@ class TorchConstitutiveProvider:
         bundle: ModelBundle,
     ) -> None:
         manifest = bundle.manifest
+        try:
+            required = Requirement(str(manifest["provider_compatibility"]))
+        except InvalidRequirement as exc:
+            raise ModelBundleError("Invalid provider compatibility requirement.") from exc
+        if (
+            canonicalize_name(required.name) != "agentfem-learning"
+            or required.marker is not None
+            or required.url is not None
+            or required.extras
+            or not required.specifier.contains(__version__, prereleases=True)
+        ):
+            raise ModelBundleError(
+                f"Bundle requires {required}; running agentfem-learning {__version__}."
+            )
         if specification.architecture != bundle.architecture_id:
             raise ModelBundleError("Specification architecture differs from model.json.")
         declared_name = specification.provenance.get("model_name")
@@ -85,7 +103,10 @@ class TorchConstitutiveProvider:
             for name in ("stress", "state", "batch", "energy", "diagnostics")
             if manifest_capabilities.get(name) is True
         }
-        if manifest_capabilities.get("tangent") not in {None, "none"}:
+        if manifest_capabilities.get("tangent") in {
+            "analytic_consistent",
+            "autodiff_consistent",
+        }:
             available.add("consistent_tangent")
         if not set(specification.capabilities).issubset(available):
             raise ModelBundleError("Requested capabilities differ from the model bundle.")
@@ -113,25 +134,23 @@ class TorchConstitutiveProvider:
         self._validate_specification(specification, bundle)
         key = (bundle.manifest_sha256, self.runtime.device, self.runtime.dtype)
         material = self._cache.get(key)
-        if material is None:
+        cache_miss = material is None
+        if cache_miss:
             started = time.perf_counter()
             loader = architecture_loader(bundle.architecture_id)
             material = loader(bundle, self.runtime)
-            self._cache[key] = material
-            self._load_seconds[key] = time.perf_counter() - started
+            elapsed = time.perf_counter() - started
         if material.state_schema.summary() != specification.state_schema.summary():
             raise ModelBundleError("State schema differs between specification and bundle.")
-        if (
-            material.parameter_schema.summary()
-            != specification.parameter_schema.summary()
-        ):
-            raise ModelBundleError(
-                "Parameter schema differs between specification and bundle."
-            )
+        if material.parameter_schema.summary() != specification.parameter_schema.summary():
+            raise ModelBundleError("Parameter schema differs between specification and bundle.")
         if material.tangent_convention != specification.tangent_convention:
             raise ModelBundleError(
                 "Tangent convention differs between specification and bundle."
             )
+        if cache_miss:
+            self._cache[key] = material
+            self._load_seconds[key] = elapsed
         return material
 
     def evidence(
@@ -139,6 +158,7 @@ class TorchConstitutiveProvider:
         specification: LearnedConstitutiveSpec,
     ) -> dict[str, object]:
         bundle = load_model_bundle(Path(specification.artifact))
+        self._validate_specification(specification, bundle)
         key = (bundle.manifest_sha256, self.runtime.device, self.runtime.dtype)
         return {
             **bundle.summary(),

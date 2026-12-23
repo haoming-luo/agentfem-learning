@@ -97,6 +97,10 @@ class DenimMaterial:
         if self.tangent_mode not in {"autodiff_consistent", "none"}:
             raise ValueError("DENIM tangent mode must be autodiff_consistent or none.")
         self._torch, self._device, self._dtype = self.runtime.resolve()
+        self._iterations = {
+            name: self.bundle.manifest["architecture"][name]
+            for name in ("bisection_iterations", "direction_iterations")
+        }
         self.law.to(device=self._device, dtype=self._dtype)
         self.law.eval()
 
@@ -107,6 +111,10 @@ class DenimMaterial:
             **self.bundle.summary(),
             **self.runtime.summary(),
             "tangent_generation": self.tangent_mode,
+            "integration_controls": {
+                **self._iterations,
+                "return_mapping": "bracket_secant_implicit_v1",
+            },
             "offline_runtime": True,
         }
 
@@ -139,6 +147,7 @@ class DenimMaterial:
             poisson[None],
             yield_stress[None],
             self.law,
+            **self._iterations,
         )
         return stress[0]
 
@@ -165,6 +174,12 @@ class DenimMaterial:
         return tuple(str(value) for value in status)
 
     def update_batch(self, request: SmallStrainMaterialPointBatchInput):
+        # An enclosing inference_mode disables even torch.func transforms;
+        # create ordinary tensors for the Jacobian in that case too.
+        with self._torch.inference_mode(False):
+            return self._update_batch(request)
+
+    def _update_batch(self, request):
         if request.state_schema.summary() != self.state_schema.summary():
             raise ValueError("DENIM request state schema differs from the model bundle.")
         if request.parameter_schema.summary() != self.parameter_schema.summary():
@@ -202,6 +217,7 @@ class DenimMaterial:
                 poisson,
                 yield_stress,
                 self.law,
+                **self._iterations,
             )
             packed_new = pack_state(new_state)
             elastic_strain = strain - new_state.plastic_strain
@@ -228,6 +244,11 @@ class DenimMaterial:
             dissipation = torch.clamp(plastic_work - hardening_change, min=0.0)
             yield_residual = diagnostics["yield_residual"]
             finite = torch.isfinite(packed_new).all(dim=1) & torch.isfinite(stress).all(dim=1)
+            # A consistent derivative requires a converged local equation,
+            # including when the bundle declares too few bisections.
+            limit = max(1e-10, 128 * torch.finfo(strain.dtype).eps) * yield_stress
+            if not bool(torch.all(yield_residual.abs() <= limit)):
+                raise RuntimeError("DENIM plastic consistency root has not converged.")
             peeq_monotone = new_state.peeq + 1.0e-14 >= old_state.peeq
             plastic_trace = new_state.plastic_strain[:, :3].sum(dim=-1).abs()
         stress_np = _voigt_to_tensor(stress.detach().cpu().numpy())

@@ -3,6 +3,8 @@
 
 from copy import deepcopy
 
+import pytest
+
 from agentfem_learning.learned_constitutive import evaluate_calibration_evidence
 
 
@@ -56,3 +58,33 @@ def test_calibration_evidence_rejects_leakage_and_placeholder_status():
     placeholder = deepcopy(_record())
     placeholder["status"] = "not_established"
     assert not evaluate_calibration_evidence(placeholder).accepted
+
+
+@pytest.mark.parametrize(
+    "section,key,bad",
+    [
+        ("source", "kind", []),
+        ("source", "license", "REPLACE_WITH_REUSE_TERMS"),
+        ("calibration_objective", "name", "REPLACE_WITH_OBJECTIVE_NAME"),
+        ("model", "revision", "HEAD"),
+        ("model", "revision", "main"),
+        ("partitions", "held_out", ["fit-1 "]),
+        ("units", "stress", " "),
+        ("metric", "value", True),
+        ("metric", "value", -1),
+        ("metric", "value", 10**400),
+        ("metric", "sample_count", True),
+        ("metric", "maximum", float("inf")),
+        ("metric", "maximum", True),
+    ],
+)
+def test_incomplete_or_malformed_evidence_cannot_promote(section, key, bad):
+    record = _record()
+    record["held_out_metrics"][0]["value"] = 0
+    item = record["held_out_metrics"][0] if section == "metric" else record[section]
+    item[key] = bad
+    assert not evaluate_calibration_evidence(record).accepted
+
+
+def test_not_a_record():
+    assert not evaluate_calibration_evidence(None).accepted

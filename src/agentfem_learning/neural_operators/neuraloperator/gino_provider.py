@@ -10,12 +10,18 @@ from agentfem.step_providers import StepOptionContract, StepProvider
 
 from agentfem_learning import __version__
 
+from .._contracts import check_export
 from .checks import OperatorCheck, OperatorCheckContext
-from .data_claims import operator_dataset_integrity_claim
+from .data_claims import (
+    held_out_claim,
+    independent_test_claim,
+    operator_dataset_integrity_claim,
+)
 from .gino import GINOTrainingOptions, train_gino
 
 _PROVIDER_CHECKS = {
     "held_out_field_error",
+    "independent_test_error",
     "geometry_transfer",
     "output_query_transfer",
     "permutation_equivariance",
@@ -67,7 +73,7 @@ class GINOStep:
             check.evaluate(
                 OperatorCheckContext(
                     specification=self.specification,
-                    training_dataset=self.dataset,
+                    training_dataset=outcome.training_dataset,
                     validation_dataset=outcome.validation_dataset,
                     predictions=outcome.predictions,
                     references=outcome.references,
@@ -85,10 +91,14 @@ class GINOStep:
             implemented.add("geometry_transfer")
         if outcome.output_query_transfer:
             implemented.add("output_query_transfer")
+        if self.test_dataset is not None:
+            implemented.add("independent_test_error")
         implemented.update(check.name for check in self.check_evaluators)
         missing = tuple(
             item for item in self.specification.required_checks if item not in implemented
         )
+        if self.output is None and self.check_evaluators:
+            check_export(outcome, self.specification, self.dataset)
         result = results.SimulationResult(
             self.name if name is None else str(name),
             metadata={
@@ -124,6 +134,8 @@ class GINOStep:
         result.add_scientific_inputs(
             specification=self.specification,
             dataset=self.dataset,
+            partition_fingerprints=outcome.data_quality["partition_fingerprints"],
+            training_options=asdict(self.options),
             geometry=outcome.geometry_configuration,
             operator_checks=tuple(check.summary() for check in self.check_evaluators),
         )
@@ -159,21 +171,25 @@ class GINOStep:
                     description="Held-out GINO prediction and reference point field.",
                     processing={
                         "representation": encoding.representation,
+                        "field_metadata": dict(encoding.metadata),
                         "prediction_dataset": f"prediction_{index}",
                         "reference_dataset": f"reference_{index}",
                         "coordinate_array": outcome.geometry_configuration["output_queries"],
-                        "dataset_fingerprint": self.dataset.fingerprint,
+                        "partition": "validation",
+                        "dataset_fingerprint": outcome.validation_dataset.fingerprint,
                     },
                 )
         claims = [
             operator_dataset_integrity_claim(outcome.data_quality),
-            _held_out_claim(outcome.metrics, self.options),
+            held_out_claim(outcome.metrics, self.options),
             _permutation_claim(outcome.metrics, self.options),
         ]
         if outcome.geometry_transfer:
             claims.append(_geometry_transfer_claim(outcome.metrics, self.options))
         if outcome.output_query_transfer:
             claims.append(_output_query_transfer_claim(outcome.metrics, self.options))
+        if self.test_dataset is not None:
+            claims.append(independent_test_claim(outcome.metrics, self.options))
         claims.extend(custom_claims)
         claims.extend(_inconclusive_claim(item) for item in missing)
         result.add_verification(
@@ -191,26 +207,7 @@ class GINOStep:
         return result
 
 
-def _held_out_claim(metrics, options):
-    return verification.VerificationClaim.compare(
-        name="held_out_field_error",
-        observable="validation_maximum_case_relative_l2_error",
-        actual=float(metrics["validation_maximum_case_relative_l2_error"]),
-        expected=0.0,
-        reference="independent cases excluded from optimizer updates",
-        absolute_tolerance=options.relative_l2_tolerance,
-        validity_domain="declared point fields, registered geometries, and parameter domain",
-        evidence={
-            "acceptance_metric": "maximum per-case relative L2 over physical point fields",
-            "global_relative_l2_error": float(metrics["validation_relative_l2_error"]),
-            "median_case_relative_l2_error": float(
-                metrics["validation_median_case_relative_l2_error"]
-            ),
-            "p95_case_relative_l2_error": float(
-                metrics["validation_p95_case_relative_l2_error"]
-            ),
-        },
-    )
+
 
 
 def _permutation_claim(metrics, options):
@@ -337,6 +334,7 @@ def _lower_gino(model, request):
         progress=bool(request.option("progress", False)),
         coordinate_bounds=request.option("coordinate_bounds"),
         neighbor_backend=str(request.option("neighbor_backend", "native")),
+        output_centering=request.option("output_centering", "channel"),
     )
     return model.add_step(
         GINOStep(
@@ -404,6 +402,7 @@ GINO_PROVIDER = StepProvider(
             "progress",
             "coordinate_bounds",
             "neighbor_backend",
+            "output_centering",
         ),
         required=("dataset",),
     ),
