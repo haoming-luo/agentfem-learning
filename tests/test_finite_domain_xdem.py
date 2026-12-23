@@ -541,9 +541,9 @@ def test_westergaard_boundary_field_is_serializable_and_two_sheeted():
     )
     exact = network._spatial_field(traces)
     assert exact[0, 0] == pytest.approx(0.0, abs=1.0e-18)
-    assert exact[0, 1] == pytest.approx(-exact[1, 1], rel=1.0e-8)
+    assert exact[0, 1].item() == pytest.approx(-exact[1, 1].item(), rel=1.0e-8)
     assert exact[0, 1] > 0.0
-    assert exact[2, 0] == pytest.approx(-exact[3, 0], rel=1.0e-12)
+    assert exact[2, 0].item() == pytest.approx(-exact[3, 0].item(), rel=1.0e-12)
     assert exact[2, 1] == pytest.approx(0.0, abs=1.0e-18)
 
     boundary = torch.tensor(
@@ -684,7 +684,7 @@ def test_riemann_sheet_coordinate_is_double_valued_only_on_finite_crack():
     assert mapped[1, 1] == pytest.approx(-1.0, rel=1.0e-7)
     assert mapped[2, 0] == pytest.approx(np.sqrt(3.0), rel=1.0e-7)
     assert mapped[3, 0] == pytest.approx(np.sqrt(3.0), rel=1.0e-7)
-    assert mapped[2, 1] == pytest.approx(-mapped[3, 1], rel=1.0e-7)
+    assert mapped[2, 1].item() == pytest.approx(-mapped[3, 1].item(), rel=1.0e-7)
     assert abs(float(mapped[2, 1])) < 2.0e-8
     assert network.regular_network[0].in_features == 4
 
