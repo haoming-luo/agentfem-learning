@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.11", "3.12"]
-        core: ["main", "v0.5.2"]
+        core: ["main", "v0.6.0", "v0.5.2"]
     runs-on: ubuntu-latest
     env:
       UCX_TLS: tcp,sm,self
@@ -44,8 +44,12 @@ jobs:
         run: |
           git clone --branch "${{ matrix.core }}" --depth 1 https://github.com/haoming-luo/agentfem.git ../agentfem
           python -c "import sys; assert sys.version.startswith('${{ matrix.python }}.')"
-          python -m build --wheel --outdir /tmp/agentfem-core-dist ../agentfem
-          python -m build --wheel --outdir /tmp/agentfem-learning-dist .
+          if [ "${{ matrix.core }}" = "v0.6.0" ]; then
+            python -m pip wheel --no-deps --wheel-dir /tmp/agentfem-core-dist "agentfem==0.6.0"
+          else
+            python -m build --wheel --outdir /tmp/agentfem-core-dist ../agentfem
+          fi
+          python -m build --outdir /tmp/agentfem-learning-dist .
 
       - name: Install the exact wheels under test
         run: |
@@ -56,14 +60,24 @@ jobs:
       - name: Check source and package
         run: |
           python -m ruff check src tests examples --no-cache
-          python -m build --sdist
-          python -m twine check dist/*
-          archives=(dist/*.tar.gz)
+          python -m twine check --strict /tmp/agentfem-learning-dist/*
+          archives=(/tmp/agentfem-learning-dist/*.tar.gz)
           test "${#archives[@]}" -eq 1
           echo "AGENTFEM_LEARNING_SDIST=${archives[0]}" >> "$GITHUB_ENV"
+          python - <<'PY'
+          from importlib.metadata import version
+          import os
+          import agentfem_learning
+          installed = version("agentfem-learning")
+          assert agentfem_learning.__version__ == installed
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              assert os.environ["GITHUB_REF_NAME"] == "v" + installed
+          PY
 
       - name: Run provider and evidence tests
-        run: python -m pytest
+        run: |
+          python -m pytest
+          python examples/history_selection.py
 
       - name: Check the portable field kit when the paired core is available
         if: matrix.core == 'main'
@@ -128,3 +142,26 @@ jobs:
             /tmp/agentfem-extension-acceptance.json
             /tmp/agentfem-xdem-project.json
           if-no-files-found: warn
+
+      - name: Retain the exact pair tested against the published core
+        if: matrix.python == '3.11' && matrix.core == 'v0.6.0'
+        uses: actions/upload-artifact@v7
+        with:
+          name: learning-distributions
+          path: /tmp/agentfem-learning-dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified Learning distributions
+    needs: scientific-learning-providers
+    if: github.repository == 'haoming-luo/agentfem-learning' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: learning-distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

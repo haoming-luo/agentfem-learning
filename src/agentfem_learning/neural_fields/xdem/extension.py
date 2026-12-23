@@ -2,6 +2,8 @@
 
 from agentfem import extensions
 
+from agentfem_learning import __version__
+
 from .finite_domain_provider import XDEM_FINITE_DOMAIN_PROVIDER
 from .provider import XDEM_REFERENCE_PROVIDER
 from .vector_provider import XDEM_VECTOR_PROVIDER
@@ -16,7 +18,7 @@ def _register(context: extensions.ExtensionContext) -> None:
 extension = extensions.Extension(
     spec=extensions.ExtensionSpec(
         name="agentfem-learning.xdem",
-        version="0.1.0a1",
+        version=__version__,
         description="Experimental XDEM neural-field provider in AgentFEM-Learning.",
         capabilities=(
             "learning.neural_field.energy",

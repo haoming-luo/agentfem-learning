@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.1.0a1 - Unreleased
+## 0.1.0
+
+First standalone release. AgentFEM 0.6.0 supports the provider workflows
+below. Field selection, common-probe exchange and review ledgers are previews
+that require the corresponding APIs on AgentFEM main.
 
 - Add the fixed DENIM v1 acceptance contract: authenticated checkpoint
   migration, installed-wheel model/data identity, a 121-step material-point

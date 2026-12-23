@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentfem-learning"
-version = "0.1.0a1"
+version = "0.1.0"
 description = "Official scientific-learning providers and references for AgentFEM."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,7 +19,7 @@ classifiers = [
   "Topic :: Scientific/Engineering",
 ]
 dependencies = [
-  "agentfem>=0.3.7.dev0",
+  "agentfem>=0.5.2",
   "numpy>=1.26",
   "packaging>=23",
 ]

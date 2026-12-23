@@ -10,6 +10,8 @@ import torch
 from agentfem import learning, results, verification
 from agentfem.step_providers import StepOptionContract, StepProvider
 
+from agentfem_learning import __version__
+
 from ._quality import assess_field
 from .finite_domain_solver import problem_from_spec, train_finite_domain
 from .reference import ReferenceTrainingOptions
@@ -60,7 +62,7 @@ class XDEMFiniteDomainStep:
             selected_name,
             metadata={
                 "provider": "agentfem-learning.xdem",
-                "provider_version": "0.1.0a1",
+                "provider_version": __version__,
                 "method": "finite_domain_xdem_d",
                 "neural_representation": {
                     "family": outcome.model.representation_family,
