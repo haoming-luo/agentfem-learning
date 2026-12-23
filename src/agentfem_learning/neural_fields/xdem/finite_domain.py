@@ -325,6 +325,12 @@ class StaticXDEMProblem2D:
             raise TypeError("cracks must be an AgentFEM CrackSet2D.")
         if not hasattr(self.material, "summary"):
             raise TypeError("material must expose AgentFEM fracture-material semantics.")
+        if "sheet_order" in self.metadata:
+            order = self.metadata["sheet_order"]
+            if self.metadata.get("neural_representation") != "elastic_sheet_potentials":
+                raise ValueError("sheet_order requires elastic_sheet_potentials.")
+            if type(order) is not int or not 1 <= order <= 8:
+                raise ValueError("sheet_order must be an integer from 1 to 8.")
         conditions = tuple(self.conditions)
         supported_conditions = (
             VectorBoundaryCondition2D,
@@ -576,6 +582,7 @@ def finite_domain_spec(
     *,
     domain_samples: int = 4096,
     boundary_samples: int = 256,
+    quadrature_variant: int = 0,
 ) -> learning.NeuralFieldSpec:
     """Lower a finite-domain problem into the common neural-field language.
 
@@ -586,6 +593,10 @@ def finite_domain_spec(
 
     if not isinstance(problem, StaticXDEMProblem2D):
         raise TypeError("problem must be a StaticXDEMProblem2D.")
+    # Only three distinct deterministic tilings exist. Do not advertise
+    # arbitrary seeds as independent Monte Carlo draws.
+    if type(quadrature_variant) is not int or quadrature_variant not in (0, 1, 2):
+        raise ValueError("quadrature_variant must be 0, 1 or 2.")
     domain_count = int(domain_samples)
     boundary_count = int(boundary_samples)
     if domain_count < 64 or boundary_count < 16:
@@ -653,7 +664,7 @@ def finite_domain_spec(
             role="training",
             strategy="xdem:domain_quadrature",
             count=domain_count,
-            seed=2026,
+            seed=2026 + quadrature_variant,
             implementation=("agentfem_learning.neural_fields.xdem:finite_domain_quadrature"),
         ),
         validation=learning.IntegrationRule(
@@ -661,7 +672,7 @@ def finite_domain_spec(
             role="validation",
             strategy="xdem:independent_domain_quadrature",
             count=max(domain_count, 4096),
-            seed=3026,
+            seed=3026 + quadrature_variant,
             independent_of=("finite_domain_energy_points",),
             implementation=("agentfem_learning.neural_fields.xdem:finite_domain_quadrature"),
         ),
@@ -671,7 +682,7 @@ def finite_domain_spec(
                 role="refinement",
                 strategy="xdem:refined_domain_quadrature",
                 count=max(2 * domain_count, 8192),
-                seed=4026,
+                seed=4026 + quadrature_variant,
                 independent_of=(
                     "finite_domain_energy_points",
                     "finite_domain_validation_points",
@@ -690,8 +701,18 @@ def finite_domain_spec(
         "published_crack_coordinate": "published_crack_coordinates",
         "bounded_sheet_coordinate": "bounded_sheet_coordinates",
         "riemann_sheet_coordinate": "riemann_sheet_coordinates",
+        "localized_sheet_gradient": "localized_sheet_gradient",
     }.get(representation_family, "crack_jump_functions")
     representation_features = ("coordinates", crack_feature)
+    if representation_family == "elastic_sheet_potentials":
+        representation_features = ("coordinates",)
+        enrichments = tuple(
+            f"xdem:elastic_sheet:{crack.crack_id}" for crack in problem.cracks.cracks
+        )
+    else:
+        enrichments = tuple(
+            f"xdem:williams_tip:{tip_id}" for tip_id in problem.active_tip_ids
+        )
     return learning.NeuralFieldSpec(
         fields=(displacement,),
         objectives=(
@@ -728,9 +749,7 @@ def finite_domain_spec(
                 fields=(displacement.name,),
                 architecture=f"xdem:{representation_family}_vector_field",
                 features=representation_features,
-                enrichments=tuple(
-                    f"xdem:williams_tip:{tip_id}" for tip_id in problem.active_tip_ids
-                ),
+                enrichments=enrichments,
                 implementation=(
                     "agentfem_learning.neural_fields.xdem:FiniteDomainVectorNetwork"
                 ),
@@ -742,7 +761,7 @@ def finite_domain_spec(
                 on="domain",
                 strategy="xdem:uniform_or_gauss",
                 count=domain_count,
-                seed=2026,
+                seed=2026 + quadrature_variant,
             ),
             learning.SamplingPlan(
                 name="finite_domain_boundary_points",

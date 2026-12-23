@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import random
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ...training import TrainingEpoch, TrainingLedger
+from .._contracts import check_export, check_identity, checked_encoding, source_contract
 from ..data_quality import (
     OperatorDatasetAudit,
     audit_operator_dataset,
@@ -20,6 +24,10 @@ from ..data_quality import (
     require_consistent_operator_labels,
     require_independent_operator_partitions,
 )
+from ._precision import PrecisionAudit, as_model_values, require_operator_precision
+
+if TYPE_CHECKING:
+    from .gino import GINOPredictor
 
 
 @dataclass(frozen=True)
@@ -43,6 +51,7 @@ class NeuralOperatorTrainingOptions:
     progress: bool = False
 
     def __post_init__(self) -> None:
+        _validate_training_scalars(self)
         modes = tuple(int(value) for value in self.n_modes)
         if not modes or any(value < 1 for value in modes):
             raise ValueError("n_modes must contain positive spatial mode counts.")
@@ -57,8 +66,7 @@ class NeuralOperatorTrainingOptions:
         if self.minimum_delta < 0.0 or self.relative_l2_tolerance <= 0.0:
             raise ValueError("Training tolerances must be non-negative and meaningful.")
         dtype = str(self.dtype).lower()
-        if dtype not in {"float32", "float64"}:
-            raise ValueError("dtype must be 'float32' or 'float64'.")
+        require_operator_precision(dtype)
         object.__setattr__(self, "n_modes", modes)
         object.__setattr__(self, "dtype", dtype)
 
@@ -102,6 +110,7 @@ class NeuralOperatorOutcome:
     train_case_ids: tuple[str, ...]
     validation_case_ids: tuple[str, ...]
     validation_dataset: object
+    training_dataset: object
     test_case_ids: tuple[str, ...] = ()
     resolution_transfer: bool = False
 
@@ -110,6 +119,7 @@ class NeuralOperatorOutcome:
 
         import torch
 
+        check_export(self, specification, dataset)
         output = Path(path)
         output.mkdir(parents=True, exist_ok=True)
         state_path = output / "operator_state.pt"
@@ -130,6 +140,10 @@ class NeuralOperatorOutcome:
                 "output_statistics": self.output_statistics.summary(),
                 "input_names": tuple(dataset.input_names),
                 "parameter_names": tuple(specification.parameter_inputs),
+                "parameter_shapes": {
+                    name: tuple(dataset.parameters[name].shape[1:])
+                    for name in specification.parameter_inputs
+                },
                 "output_names": tuple(dataset.output_names),
                 "input_shapes": {
                     name: tuple(dataset.fields[name].shape[1:]) for name in dataset.input_names
@@ -205,8 +219,13 @@ class NeuralOperatorPredictor:
                 f"missing={sorted(expected_fields - supplied_fields)}, "
                 f"extra={sorted(supplied_fields - expected_fields)}."
             )
-        arrays = [np.asarray(fields[name], dtype=float) for name in self.input_names]
+        arrays = [_real_array(fields[name], name) for name in self.input_names]
         _validate_field_family(arrays, label="prediction inputs")
+        for name, array in zip(self.input_names, arrays, strict=True):
+            shape = self.record["input_shapes"][name]
+            if array.ndim != len(shape) + 1 or array.shape[1] != shape[0]:
+                raise ValueError(f"Unexpected channel count or spatial rank for {name}.")
+        _check_parameter_shapes(self.record, parameters)
         values = np.concatenate(arrays, axis=1)
         parameter_names = tuple(self.record.get("parameter_names", ()))
         if parameter_names:
@@ -243,11 +262,16 @@ class NeuralOperatorPredictor:
             if self.record["model_configuration"].get("dtype") == "float64"
             else torch.float32
         )
+        normalized = as_model_values(
+            normalized, self.record["model_configuration"].get("dtype", "float32"), "prediction"
+        )
         tensor = torch.as_tensor(normalized, dtype=dtype, device=self.device)
         self.model.eval()
         with torch.no_grad():
             prediction = self.model(tensor).detach().cpu().numpy()
         physical = self.output_statistics.denormalize(prediction)
+        if not np.isfinite(physical).all():
+            raise ValueError("Non-finite operator prediction.")
         return _split_channels(
             physical,
             self.output_names,
@@ -287,9 +311,7 @@ def train_operator(
             seed=options.seed,
         )
         training = dataset.subset(training_indices, name=f"{dataset.name}_train")
-        validation = dataset.subset(
-            validation_indices, name=f"{dataset.name}_validation"
-        )
+        validation = dataset.subset(validation_indices, name=f"{dataset.name}_validation")
     else:
         training = dataset
         validation = validation_dataset
@@ -297,6 +319,8 @@ def train_operator(
     if test_dataset is not None:
         _validate_contract(specification, test_dataset, allow_resolution_change=True)
     _require_disjoint_case_ids(training, validation, test_dataset)
+    _require_compatible_partitions(specification, training, validation, test_dataset)
+    source = source_contract(specification, dataset, validation, test_dataset)
 
     training_audit = _audit_structured_dataset(specification, training)
     validation_audit = _audit_structured_dataset(specification, validation)
@@ -315,14 +339,16 @@ def train_operator(
     test_audit = None
     if test_dataset is not None:
         test_audit = _audit_structured_dataset(specification, test_dataset)
-        require_consistent_operator_labels(
-            test_audit, partition="test", provider="FNO/TFNO"
-        )
+        require_consistent_operator_labels(test_audit, partition="test", provider="FNO/TFNO")
         require_independent_operator_partitions(
             training_audit,
             test_audit,
             right_name="test",
             provider="FNO/TFNO",
+        )
+        require_independent_operator_partitions(
+            validation_audit, test_audit, left_name="validation",
+            right_name="test", provider="FNO/TFNO",
         )
 
     device = _resolve_device(options.device, torch)
@@ -342,6 +368,13 @@ def train_operator(
     y_train = output_statistics.normalize(y_train)
     x_validation = input_statistics.normalize(x_validation)
     y_validation = output_statistics.normalize(y_validation)
+    precision = PrecisionAudit(options.dtype)
+    precision.add("training", training_audit, x_train)
+    precision.add("validation", validation_audit, x_validation)
+    if test_dataset is not None:
+        test_inputs = _input_matrix(specification, test_dataset)
+        precision.add("test", test_audit, input_statistics.normalize(test_inputs))
+        del test_inputs
 
     configuration = {
         "architecture": specification.architecture,
@@ -477,7 +510,14 @@ def train_operator(
     if test_audit is not None:
         metrics.update(operator_audit_metrics("test", test_audit))
     data_quality = {
-        "identity": "declared input fields + parameters + structured coordinates",
+        "source_contract": source,
+        "model_inputs": precision.summary(),
+        "partition_fingerprints": {
+            "training": training.fingerprint,
+            "validation": validation.fingerprint,
+            "test": None if test_dataset is None else test_dataset.fingerprint,
+        },
+        "identity": "declared input fields on index grid + parameters",
         "partition_policy": "exact_input_groups_are_partition_atomic",
         "conflict_tolerance": 1.0e-10,
         "training": training_audit.summary(),
@@ -497,12 +537,15 @@ def train_operator(
         train_case_ids=training.case_ids,
         validation_case_ids=validation.case_ids,
         validation_dataset=validation,
+        training_dataset=training,
         test_case_ids=test_case_ids,
         resolution_transfer=resolution_transfer,
     )
 
 
-def load_predictor(path: str | Path, *, device: str = "cpu") -> NeuralOperatorPredictor:
+def load_predictor(
+    path: str | Path, *, device: str = "cpu", expected_sha256: str | None = None
+) -> NeuralOperatorPredictor | GINOPredictor:
     """Load a provider artifact without requiring the original training process."""
 
     try:
@@ -514,26 +557,51 @@ def load_predictor(path: str | Path, *, device: str = "cpu") -> NeuralOperatorPr
         ) from exc
 
     selected_device = _resolve_device(device, torch)
-    record = torch.load(Path(path), map_location=selected_device, weights_only=True)
+    source = Path(path)
+    if expected_sha256 is not None:
+        payload = source.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != expected_sha256:
+            raise ValueError("Operator state integrity check failed.")
+        source = io.BytesIO(payload)
+    record = torch.load(source, map_location=selected_device, weights_only=True)
+    quality = record.get("data_quality", {})
+    if "source_contract" in quality:
+        check_identity(
+            quality["source_contract"], record["specification"], record["dataset_fingerprint"]
+        )
     configuration = dict(record["model_configuration"])
-    if configuration.get("architecture") == "gino":
-        from .gino import load_gino_predictor
-
-        return load_gino_predictor(path, device=device)
     architecture = configuration.pop("architecture")
     dtype_name = configuration.pop("dtype", "float32")
+    require_operator_precision(dtype_name)
+    if architecture not in {"fno", "tfno", "gino"}:
+        raise ValueError(f"Unsupported operator architecture: {architecture!r}.")
+    _validate_normalization(record)
+    for key, tensor in record["state_dict"].items():
+        if (tensor.is_complex() and tensor.dtype != torch.complex64) or (
+            tensor.is_floating_point() and tensor.dtype != torch.float32
+        ):
+            raise ValueError(f"Unexpected operator tensor precision in {key!r}.")
     dtype = torch.float64 if dtype_name == "float64" else torch.float32
     model_class = TFNO if architecture == "tfno" else FNO
+    predictor_class = NeuralOperatorPredictor
+    if architecture == "gino":
+        from neuralop.models import GINO
+
+        from .gino import GINOPredictor
+
+        model_class = GINO
+        predictor_class = GINOPredictor
     default_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(dtype)
-        model = model_class(**configuration)
+        with torch.random.fork_rng(devices=[]):
+            model = model_class(**configuration)
     finally:
         torch.set_default_dtype(default_dtype)
     model.load_state_dict(record["state_dict"])
     model.to(selected_device)
     model.eval()
-    return NeuralOperatorPredictor(model, record, device=selected_device)
+    return predictor_class(model, record, device=selected_device)
 
 
 def _validate_contract(
@@ -566,26 +634,15 @@ def _validate_contract(
                 "use a geometry-aware operator rather than padding varying meshes."
             )
     for item in (*specification.inputs, *specification.outputs):
-        dataset_encoding = dataset.encoding(item.name)
-        specification_encoding = item.summary()
-        for attribute in (
-            "role",
-            "unit",
-            "representation",
-            "geometry_encoding",
-            "mesh_policy",
-        ):
-            if dataset_encoding.get(attribute) != specification_encoding.get(attribute):
-                raise ValueError(
-                    f"Dataset field {item.name!r} disagrees with the specification "
-                    f"for {attribute!r}."
-                )
+        checked_encoding(item, dataset)
     missing_parameters = set(specification.parameter_inputs).difference(dataset.parameters)
     if missing_parameters:
         raise ValueError(
             f"Dataset is missing declared operator parameters {sorted(missing_parameters)}."
         )
     arrays = [dataset.fields[name] for name in (*expected_inputs, *expected_outputs)]
+    if any(array.dtype.kind not in "iuf" for array in arrays):
+        raise ValueError("FNO and TFNO require real numeric fields.")
     _validate_field_family(arrays, label="operator fields")
     if any(item.shape is None for item in (*specification.inputs, *specification.outputs)):
         raise ValueError(
@@ -602,13 +659,61 @@ def _validate_contract(
                 )
 
 
+def _validate_training_scalars(options):
+    if not np.isfinite((
+        options.learning_rate, options.weight_decay, options.minimum_delta,
+        options.relative_l2_tolerance, options.validation_fraction,
+    )).all():
+        raise ValueError("Training scalars and verification tolerances must be finite.")
+
+
+def _real_array(values, name):
+    """Do not silently discard phase or parse strings as physical channels."""
+    data = np.asarray(values)
+    if data.dtype.kind not in "iuf":
+        raise ValueError(f"Expected real numeric values for {name!r}.")
+    return data.astype(float, copy=False)
+
+
 def _validate_field_family(arrays: list[np.ndarray], *, label: str) -> None:
     if not arrays or any(array.ndim < 3 for array in arrays):
         raise ValueError(f"{label} must use (case, channel, spatial...) arrays.")
     sample_counts = {array.shape[0] for array in arrays}
+    if any(not array.size or not np.isfinite(array).all() for array in arrays):
+        raise ValueError(f"{label} must be finite and nonempty.")
     spatial_shapes = {array.shape[2:] for array in arrays}
     if len(sample_counts) != 1 or len(spatial_shapes) != 1:
         raise ValueError(f"{label} must share case counts and spatial grids.")
+
+
+def _require_compatible_partitions(specification, training, *others) -> None:
+    """A change in sampling must not reinterpret a field or parameter channel."""
+    for item in (*specification.inputs, *specification.outputs):
+        channels = training.fields[item.name].shape[1]
+        if item.shape and item.shape[0] != channels:
+            raise ValueError(f"Field {item.name!r} has an unexpected channel count.")
+        for data in (training, *others):
+            if data is None:
+                continue
+            if data.fields[item.name].shape[1] != channels:
+                raise ValueError(f"Field {item.name!r} channel count changed between partitions.")
+    for data in others:
+        if data is None:
+            continue
+        for name in specification.parameter_inputs:
+            if data.parameters[name].shape[1:] != training.parameters[name].shape[1:]:
+                raise ValueError(f"Parameter {name!r} shape changed between partitions.")
+        if specification.architecture in {"fno", "tfno"}:
+            if set(data.coordinates) != set(training.coordinates):
+                raise ValueError("FNO coordinate names differ between partitions.")
+            same_grid_shape = (
+                training.fields[training.input_names[0]].shape[2:]
+                == data.fields[data.input_names[0]].shape[2:]
+            )
+            for name, coords in data.coordinates.items():
+                original = training.coordinates[name][0]
+                if same_grid_shape and not np.array_equal(coords[0], original):
+                    raise ValueError(f"FNO coordinate grid {name!r} changed at fixed resolution.")
 
 
 def _require_disjoint_case_ids(*collections) -> None:
@@ -628,12 +733,9 @@ def _require_disjoint_case_ids(*collections) -> None:
         )
 
 
-def _matrices(specification, dataset) -> tuple[np.ndarray, np.ndarray]:
+def _input_matrix(specification, dataset) -> np.ndarray:
     inputs = [
-        np.asarray(dataset.fields[item.name], dtype=float) for item in specification.inputs
-    ]
-    outputs = [
-        np.asarray(dataset.fields[item.name], dtype=float) for item in specification.outputs
+        _real_array(dataset.fields[item.name], item.name) for item in specification.inputs
     ]
     input_values = np.concatenate(inputs, axis=1)
     if specification.parameter_inputs:
@@ -649,7 +751,14 @@ def _matrices(specification, dataset) -> tuple[np.ndarray, np.ndarray]:
             ),
             axis=1,
         )
-    return input_values, np.concatenate(outputs, axis=1)
+    return input_values
+
+
+def _matrices(specification, dataset) -> tuple[np.ndarray, np.ndarray]:
+    outputs = [
+        _real_array(dataset.fields[item.name], item.name) for item in specification.outputs
+    ]
+    return _input_matrix(specification, dataset), np.concatenate(outputs, axis=1)
 
 
 def _audit_structured_dataset(specification, dataset) -> OperatorDatasetAudit:
@@ -663,12 +772,8 @@ def _audit_structured_dataset(specification, dataset) -> OperatorDatasetAudit:
             for name in specification.parameter_inputs
         }
     )
-    inputs.update(
-        {
-            f"coordinate:{name}": np.asarray(values)
-            for name, values in dataset.coordinates.items()
-        }
-    )
+    # FNO consumes array indices, not auxiliary physical coordinates.
+    # A changed coordinate annotation cannot make a duplicate independent.
     outputs = {
         f"field:{item.name}": np.asarray(dataset.fields[item.name])
         for item in specification.outputs
@@ -680,6 +785,15 @@ def _audit_structured_dataset(specification, dataset) -> OperatorDatasetAudit:
     )
 
 
+def _check_parameter_shapes(record, parameters):
+    # Older checkpoints stored only parameter names; preserve their name checks.
+    for name, shape in record.get("parameter_shapes", {}).items():
+        if parameters is not None and name in parameters:
+            values = np.asarray(parameters[name])
+            if values.shape[1:] != tuple(shape):
+                raise ValueError(f"Unexpected per-case parameter shape for {name}.")
+
+
 def _parameter_channels(
     parameters,
     names,
@@ -689,7 +803,9 @@ def _parameter_channels(
 ) -> np.ndarray:
     channels = []
     for name in names:
-        values = np.asarray(parameters[name], dtype=float)
+        values = _real_array(parameters[name], name)
+        if not values.ndim or not values.size or not np.isfinite(values).all():
+            raise ValueError(f"Operator parameter {name!r} requires finite case values.")
         if values.shape[0] != case_count:
             raise ValueError(f"Operator parameter {name!r} must have {case_count} cases.")
         flattened = values.reshape((case_count, -1))
@@ -732,20 +848,9 @@ def _evaluate(
     }
     predictions = _split_channels(prediction, output_names, output_shapes)
     references = _split_channels(outputs, output_names, output_shapes)
-    metrics: dict[str, float] = {}
-    aggregate_numerator = 0.0
-    aggregate_denominator = 0.0
-    for name in output_names:
-        difference = predictions[name] - references[name]
-        numerator = float(np.sum(difference**2))
-        denominator = float(np.sum(references[name] ** 2))
-        relative = np.sqrt(numerator / max(denominator, np.finfo(float).eps))
-        metrics[f"{prefix}_{name}_relative_l2_error"] = float(relative)
-        aggregate_numerator += numerator
-        aggregate_denominator += denominator
-    metrics[f"{prefix}_relative_l2_error"] = float(
-        np.sqrt(aggregate_numerator / max(aggregate_denominator, np.finfo(float).eps))
-    )
+    from ._errors import field_errors
+
+    metrics = field_errors(predictions, references, prefix, per_case=True)
     return predictions, references, metrics
 
 
@@ -760,6 +865,49 @@ def _split_channels(values, names, shapes) -> dict[str, np.ndarray]:
     if offset != selected.shape[1]:
         raise ValueError("Output channel schema does not match model prediction.")
     return result
+
+
+def _validate_normalization(record):
+    """Reject invalid scales and unintended broadcasting before constructing the model."""
+    config = record["model_configuration"]
+    points = config["architecture"] == "gino"
+    centering = record.get("geometry_configuration", {}).get("output_centering", "channel")
+    if centering not in ("channel", "registered") or (not points and centering != "channel"):
+        raise ValueError("Invalid operator output centering.")
+    for role, channels in (("input", config["in_channels"]), ("output", config["out_channels"])):
+        expected = (1, 1, channels) if points else (1, channels, *(1 for _ in config["n_modes"]))
+        stats = record[role + "_statistics"]
+        registered = role == "output" and centering == "registered"
+        if registered != ("registered_queries" in stats):
+            raise ValueError("Inconsistent registered output statistics.")
+        mean_shape = expected
+        if registered:
+            from .gino import _check_chart
+
+            chart = _real_array(stats["registered_queries"], "registered_queries")
+            _check_chart(chart)
+            if chart.shape[1] != config["gno_coord_dim"] or any(
+                f["shape"] and f["shape"][-1] != len(chart)
+                for f in record["specification"]["outputs"]
+            ):
+                raise ValueError("Unexpected registered query shape.")
+            mean_shape = (1, len(chart), channels)
+        for key in ("mean", "scale"):
+            values = _real_array(stats[key], key)
+            shape = mean_shape if key == "mean" else expected
+            if (values.shape != shape or not np.isfinite(values).all()
+                    or (key == "scale" and np.any(values <= 0))):
+                raise ValueError(f"Invalid {role} normalization {key}; expected {shape}.")
+    if points:
+        bounds = record["coordinate_transform"]
+        lower, upper = (_real_array(bounds[k], k) for k in ("lower", "upper"))
+        if (
+            lower.shape != (config["gno_coord_dim"],) or upper.shape != lower.shape
+            or not np.isfinite(lower).all() or not np.isfinite(upper).all()
+            or not np.isfinite(upper - lower).all()
+            or np.any(upper - lower <= np.finfo(float).eps)
+        ):
+            raise ValueError("Invalid GINO coordinate transform.")
 
 
 def _statistics_from_record(record) -> _ChannelStatistics:

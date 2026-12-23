@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import csv
+import io
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
+from itertools import pairwise
 from pathlib import Path
 from types import MappingProxyType
 
@@ -18,6 +20,8 @@ from agentfem.constitutive import MaterialLoadingPath
 
 
 def _readonly(values, *, ndim: int, name: str) -> np.ndarray:
+    if np.ma.isMaskedArray(values) or np.asarray(values).dtype.kind not in "iuf":
+        raise ValueError(f"{name} must contain real numerical measurements.")
     selected = np.asarray(values, dtype=float)
     if selected.ndim != ndim or not np.all(np.isfinite(selected)):
         raise ValueError(f"{name} must be a finite {ndim}-dimensional array.")
@@ -50,7 +54,9 @@ class ExperimentalUniaxialHistory:
     metadata: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        sample_id = str(self.sample_id).strip()
+        if not all(isinstance(x, str) for x in (self.sample_id, self.source_identifier, self.license)):
+            raise ValueError("Sample ID, source identifier and license must be strings.")
+        sample_id = self.sample_id.strip()
         source = str(self.source_identifier).strip()
         license_name = str(self.license).strip()
         digest = str(self.source_sha256).strip().lower()
@@ -78,10 +84,21 @@ class ExperimentalUniaxialHistory:
     def point_count(self) -> int:
         return int(self.coordinate.size)
 
+    @property
+    def sample_fingerprint(self) -> str:
+        """Identity of the ordered numerical history, independent of file packaging."""
+        digest = sha256(b"uniaxial-coordinate-strain-stress-pa-v1")
+        for values in (self.coordinate, self.strain, self.stress):
+            canonical = np.array(values, dtype="<f8", copy=True)
+            canonical[canonical == 0] = 0.0
+            digest.update(canonical.tobytes())
+        return digest.hexdigest()
+
     def summary(self) -> dict[str, object]:
         return {
             "schema": "agentfem-learning.experimental-uniaxial-history.v1",
             "sample_id": self.sample_id,
+            "sample_fingerprint": self.sample_fingerprint,
             "point_count": self.point_count,
             "source_identifier": self.source_identifier,
             "source_sha256": self.source_sha256,
@@ -109,7 +126,17 @@ def read_uniaxial_csv(
     """Read a declared CSV mapping without guessing columns or units."""
 
     selected = Path(path).expanduser().resolve()
-    rows = list(csv.DictReader(selected.open(encoding="utf-8-sig", newline="")))
+    raw = selected.read_bytes()
+    reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
+    columns = reader.fieldnames or []
+    if len(set(columns)) != len(columns) or strain_column == stress_column:
+        raise ValueError("Experimental CSV requires unambiguous strain and stress columns.")
+    for scale in (strain_scale, stress_scale):
+        if isinstance(scale, bool) or not math.isfinite(float(scale)) or float(scale) == 0:
+            raise ValueError("Experimental CSV scales must be finite and nonzero.")
+    rows = list(reader)
+    if any(None in row or None in row.values() for row in rows):
+        raise ValueError("Experimental CSV row width differs from its header.")
     if not rows:
         raise ValueError("Experimental CSV contains no data rows.")
     required = (coordinate_column, strain_column, stress_column)
@@ -137,9 +164,20 @@ def read_uniaxial_csv(
         strain=strain,
         stress=stress,
         source_identifier=source_identifier,
-        source_sha256=file_sha256(selected),
+        source_sha256=sha256(raw).hexdigest(),
         license=license,
-        metadata={**dict(metadata or {}), "zero_origin_offsets": offsets},
+        metadata={
+            **dict(metadata or {}),
+            "zero_origin_offsets": offsets,
+            "csv_mapping": {
+                "coordinate": coordinate_column,
+                "strain": strain_column,
+                "stress": stress_column,
+                "strain_scale": float(strain_scale),
+                "stress_scale": float(stress_scale),
+                "zero_origin": bool(zero_origin),
+            },
+        },
     )
 
 
@@ -314,6 +352,8 @@ def uniaxial_stress_metrics(
 ) -> dict[str, float | int | str]:
     """Compare stress histories and loop work without hiding scale choices."""
 
+    if np.ma.isMaskedArray(predicted_stress_pa) or np.asarray(predicted_stress_pa).dtype.kind not in "iuf":
+        raise ValueError("Expected real numerical stress predictions.")
     predicted = np.asarray(predicted_stress_pa, dtype=float)
     if predicted.shape != history.stress.shape or not np.all(np.isfinite(predicted)):
         raise ValueError("predicted_stress_pa must match the finite measured history.")
@@ -321,10 +361,12 @@ def uniaxial_stress_metrics(
     rmse = float(np.sqrt(np.mean(error**2)))
     mae = float(np.mean(np.abs(error)))
     stress_range = float(np.ptp(history.stress))
-    measured_work = float(np.trapezoid(history.stress, history.strain))
-    predicted_work = float(np.trapezoid(predicted, history.strain))
+    integrate = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+    measured_work = float(integrate(history.stress, history.strain))
+    predicted_work = float(integrate(predicted, history.strain))
     work_scale = max(abs(measured_work), np.finfo(float).eps)
-    return {
+    work_error = abs(predicted_work - measured_work)
+    scores = {
         "schema": "agentfem-learning.uniaxial-stress-metrics.v1",
         "sample_count": history.point_count,
         "stress_rmse_pa": rmse,
@@ -333,7 +375,63 @@ def uniaxial_stress_metrics(
         "maximum_absolute_stress_error_pa": float(np.max(np.abs(error))),
         "measured_signed_work_density_j_per_m3": measured_work,
         "predicted_signed_work_density_j_per_m3": predicted_work,
-        "signed_work_relative_error": abs(predicted_work - measured_work) / work_scale,
+        "signed_work_relative_error": work_error / work_scale,
+        "absolute_work_error_j_per_m3": work_error,
+    }
+    if not all(np.isfinite(value) for key, value in scores.items() if key != "schema"):
+        raise ValueError("Non-finite stress or work comparison.")
+    return scores
+
+
+def uniaxial_cycle_metrics(strain, stress_pa, *, boundaries, closure_tolerance=1e-12):
+    """Integrate each complete strain loop and track stress at its closing phase.
+
+    Provide zero-based sample indices including the first and last samples.
+    Adjacent loops share an endpoint, not an interval. No extrapolation,
+    turning-point detection, sorting or assumption of a periodic state.
+    Signed stress work includes changes in stored energy.
+    """
+    x = _readonly(strain, ndim=1, name="strain")
+    y = _readonly(stress_pa, ndim=1, name="stress_pa")
+    if len(x) != len(y) or len(x) < 3:
+        raise ValueError("Require matching strain and stress for at least one complete loop.")
+    if (
+        isinstance(closure_tolerance, bool)
+        or not isinstance(closure_tolerance, (float, int, np.floating, np.integer))
+        or not np.isfinite(closure_tolerance)
+        or closure_tolerance < 0
+    ):
+        raise ValueError("closure_tolerance must be a non-negative absolute strain tolerance.")
+    knots = tuple(boundaries)
+    if (
+        np.ma.isMaskedArray(boundaries)
+        or len(knots) < 2
+        or not all(isinstance(i, (int, np.integer)) and not isinstance(i, bool) for i in knots)
+        or knots[0] != 0 or knots[-1] != len(x) - 1
+        or any(int(b) - int(a) < 2 for a, b in pairwise(knots))
+    ):
+        raise ValueError("Cycle boundaries must partition the entire ordered record.")
+    ends = np.array(knots, dtype=np.intp)
+    if not np.allclose(x[ends], x[0], atol=closure_tolerance, rtol=0):
+        raise ValueError("All cycle boundaries must return to the same strain.")
+    with np.errstate(over="raise", invalid="raise"):
+        increments = (0.5 * y[:-1] + 0.5 * y[1:]) * np.diff(x)
+        work = np.add.reduceat(increments, ends[:-1])
+        amplitude = np.array([np.ptp(x[i:j+1]) for i, j in pairwise(ends)])
+        if np.any(amplitude <= closure_tolerance):
+            raise ValueError("Every loop must have nonzero strain excursion.")
+        closure = y[ends[1:]]
+        drift = closure - closure[0]
+        total = np.sum(work)
+    return {
+        "schema": "agentfem-learning.uniaxial-cycle-metrics.v1",
+        "boundaries": ends.tolist(),
+        "strain_range": amplitude.tolist(),
+        "signed_work_j_per_m3": work.tolist(),
+        "total_signed_work_j_per_m3": float(total),
+        "closing_stress_pa": closure.tolist(),
+        "drift_from_first_closure_pa": drift.tolist(),
+        "maximum_absolute_stress_pa": float(np.max(np.abs(y))),
     }
 
 
@@ -346,11 +444,19 @@ def validate_sample_partitions(
 ) -> dict[str, list[str]]:
     """Require nonempty, disjoint, known sample-level partitions."""
 
-    available = {str(value) for value in available_sample_ids}
+    def identifiers(values):
+        if isinstance(values, (str, bytes)):
+            raise TypeError("Provide sequences of sample IDs.")
+        names = list(values)
+        if any(not isinstance(v, str) or not v or v != v.strip() for v in names):
+            raise ValueError("Expected nonempty, trimmed string sample IDs.")
+        return names
+
+    available = set(identifiers(available_sample_ids))
     result = {
-        "fit": [str(value) for value in fit],
-        "validation": [str(value) for value in validation],
-        "held_out": [str(value) for value in held_out],
+        "fit": identifiers(fit),
+        "validation": identifiers(validation),
+        "held_out": identifiers(held_out),
     }
     sets = {name: set(values) for name, values in result.items()}
     if any(not values or len(values) != len(sets[name]) for name, values in result.items()):

@@ -9,6 +9,10 @@ from hashlib import sha256
 
 import numpy as np
 from agentfem import campaigns, datasets
+from agentfem.provenance import content_fingerprint
+
+from ._contracts import declared_units
+from .acquisition import CampaignAcquisitionPlan
 
 
 @dataclass(frozen=True)
@@ -153,7 +157,7 @@ class ParameterPathAcquisitionPlan:
 class ParameterPathDatasetAcquisition:
     """Validated high-fidelity acquisition merged into an operator dataset."""
 
-    plan: ParameterPathAcquisitionPlan
+    plan: ParameterPathAcquisitionPlan | CampaignAcquisitionPlan
     training_dataset: object
     acquired_case_ids: tuple[str, ...]
     training_fingerprint_before: str
@@ -161,7 +165,11 @@ class ParameterPathDatasetAcquisition:
 
     def summary(self) -> dict[str, object]:
         return {
-            "kind": "parameter_path_dataset_acquisition",
+            "kind": (
+                "campaign_dataset_acquisition"
+                if isinstance(self.plan, CampaignAcquisitionPlan)
+                else "parameter_path_dataset_acquisition"
+            ),
             "plan": self.plan.summary(),
             "acquired_case_ids": self.acquired_case_ids,
             "training_fingerprint_before": self.training_fingerprint_before,
@@ -462,10 +470,12 @@ def merge_parameter_path_acquisition(
         atol=64.0 * np.finfo(float).eps * scale,
     ):
         raise ValueError("Acquired parameter values do not match the acquisition plan.")
+    return _append_acquisition(training_dataset, acquired_dataset, plan, name=name)
+
+
+def _append_acquisition(training_dataset, acquired_dataset, plan, *, name=None):
     merged = merge_operator_datasets(
-        training_dataset,
-        acquired_dataset,
-        name=name or f"{training_dataset.name}_acquired",
+        training_dataset, acquired_dataset, name=name or f"{training_dataset.name}_acquired"
     )
     return ParameterPathDatasetAcquisition(
         plan=plan,
@@ -477,8 +487,10 @@ def merge_parameter_path_acquisition(
 
 
 def _require_compatible_dataset_schema(left, right) -> None:
-    if tuple(left.encodings) != tuple(right.encodings):
+    if content_fingerprint(left.encodings) != content_fingerprint(right.encodings):
         raise ValueError("Operator datasets must have identical field encodings.")
+    if declared_units(left, left.parameters) != declared_units(right, right.parameters):
+        raise ValueError("Operator parameter units or coordinate convention changed.")
     left_contract = left.metadata.get("scientific_contract")
     right_contract = right.metadata.get("scientific_contract")
     if left_contract is None and right_contract is None:

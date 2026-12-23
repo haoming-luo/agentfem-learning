@@ -13,6 +13,7 @@ from agentfem.constitutive import (
     MaterialApplicabilityError,
     MaterialLoadingPath,
     SmallStrainMaterialPointInput,
+    validated_small_strain_update,
 )
 
 _SYMMETRIC_COMPONENTS = (
@@ -61,6 +62,13 @@ def _point_request(
     )
 
 
+def _require_fixed_increment(response):
+    if response.suggested_time_scale < 1.0 - 1.0e-12:
+        raise RuntimeError(
+            "Material requested a cutback on a fixed path; refine the loading history."
+        )
+
+
 def _mixed_control_update(
     material,
     *,
@@ -94,7 +102,8 @@ def _mixed_control_update(
     component_index = {component: index for index, component in enumerate(_SYMMETRIC_COMPONENTS)}
 
     def evaluate(strain):
-        return material.update(
+        return validated_small_strain_update(
+            material,
             _point_request(
                 material,
                 strain_old=strain_old,
@@ -103,10 +112,11 @@ def _mixed_control_update(
                 time=time,
                 time_increment=time_increment,
             )
-        ).require_usable()
+        )
 
-    for _ in range(maximum_iterations):
-        response = evaluate(candidate)
+    indices = [component_index[component] for component in unknown]
+    response = evaluate(candidate)
+    for iteration in range(maximum_iterations + 1):
         scale = max(
             reference_scale,
             float(np.max(np.abs(response.cauchy_stress), initial=0.0)),
@@ -121,8 +131,12 @@ def _mixed_control_update(
         residual_norm = float(np.max(np.abs(residual), initial=0.0))
         if residual_norm <= tolerance * scale:
             return candidate.copy(), response, residual_norm
-        indices = [component_index[component] for component in unknown]
+        if iteration == maximum_iterations:
+            break
         jacobian = np.asarray(response.consistent_tangent)[np.ix_(indices, indices)]
+        # Corrections are tensor components, not engineering shear strains.
+        if response.tangent_convention.shear_convention == "engineering":
+            jacobian[:, np.asarray(indices) >= 3] *= 2.0
         try:
             correction = np.linalg.solve(jacobian, -residual)
         except np.linalg.LinAlgError as exc:
@@ -148,7 +162,7 @@ def _mixed_control_update(
                 dtype=float,
             )
             if float(np.max(np.abs(trial_residual), initial=0.0)) < residual_norm:
-                candidate = trial
+                candidate, response = trial, trial_response
                 break
         else:
             raise RuntimeError(
@@ -250,7 +264,8 @@ def run_small_strain_material_history(
         raise ValueError("control_maximum_iterations must be positive.")
 
     initial_increment = float(path.coordinate[1] - path.coordinate[0])
-    initial_response = material.update(
+    initial_response = validated_small_strain_update(
+        material,
         _point_request(
             material,
             strain_old=path.strain[0],
@@ -260,7 +275,13 @@ def run_small_strain_material_history(
             state_old=state,
         )
     )
-    initial_response.require_usable()
+    _require_fixed_increment(initial_response)
+    if path.control != "strain" and not np.allclose(
+        initial_response.cauchy_stress[~path.strain_control],
+        path.stress[0][~path.strain_control],
+        rtol=tolerance, atol=tolerance,
+    ):
+        raise ValueError("The zero-strain state does not satisfy the initial stress targets.")
     state = np.asarray(initial_response.state_new, dtype=float).copy()
     stress = [np.asarray(initial_response.cauchy_stress, dtype=float).copy()]
     states = [state]
@@ -278,7 +299,8 @@ def run_small_strain_material_history(
         try:
             if path.control == "strain":
                 new_strain = np.asarray(path.strain[index], dtype=float)
-                response = material.update(
+                response = validated_small_strain_update(
+                    material,
                     _point_request(
                         material,
                         strain_old=old_strain,
@@ -303,12 +325,14 @@ def run_small_strain_material_history(
                     maximum_iterations=maximum_iterations,
                 )
                 maximum_control_residual = max(maximum_control_residual, control_residual)
-            response.require_usable()
+            _require_fixed_increment(response)
         except MaterialApplicabilityError as exc:
             if failure_policy == "raise" or len(accepted_strain) < 2:
                 raise
             failure = {
                 "kind": "material_applicability",
+                "code": exc.code,
+                "status": exc.status,
                 "step_index": index,
                 "coordinate": float(path.coordinate[index]),
                 "error": str(exc),

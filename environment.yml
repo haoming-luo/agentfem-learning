@@ -3,12 +3,17 @@ channels:
   - conda-forge
 dependencies:
   - python=3.11
-  - fenics-dolfinx
+  - fenics-dolfinx=0.11
+  - yaml<0.2.6
   - mpich
   - mpi4py
   - petsc4py
   - h5py
   - numpy
+  - packaging>=23
+  - scipy>=1.11
+  - matplotlib-base
+  - python-gmsh>=4.11
   - pytorch
   - pip
   - pip:

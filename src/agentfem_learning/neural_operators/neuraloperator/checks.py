@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import pairwise
+from types import MappingProxyType
 
 import numpy as np
 from agentfem import verification
@@ -28,6 +29,16 @@ class OperatorCheckContext:
     predictions: Mapping[str, object]
     references: Mapping[str, object]
     metrics: Mapping[str, float]
+
+    def __post_init__(self):
+        # A custom diagnostic must not replace built-in verification metrics
+        # or normalize held-out data in place before the artifacts are saved.
+        object.__setattr__(self, "metrics", MappingProxyType(dict(self.metrics)))
+        for label in ("predictions", "references"):
+            fields = {k: np.asarray(v).view() for k, v in getattr(self, label).items()}
+            for value in fields.values():
+                value.flags.writeable = False
+            object.__setattr__(self, label, MappingProxyType(fields))
 
 
 @dataclass(frozen=True)

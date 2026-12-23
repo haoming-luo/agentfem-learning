@@ -15,12 +15,14 @@ from .calibration import (
     CalibrationEvidenceReport,
     evaluate_calibration_evidence,
 )
+from .comparison import compare_histories
 from .experimental import (
     ExperimentalUniaxialHistory,
     prefix_uniaxial_history,
     read_uniaxial_csv,
     simplify_uniaxial_history,
     truncate_to_strain_domain,
+    uniaxial_cycle_metrics,
     uniaxial_stress_free_path,
     uniaxial_stress_metrics,
     validate_sample_partitions,
@@ -45,6 +47,7 @@ __all__ = [
     "ModelBundle",
     "ModelBundleError",
     "TorchConstitutiveProvider",
+    "compare_histories",
     "evaluate_calibration_evidence",
     "load_model_bundle",
     "prefix_uniaxial_history",
@@ -54,6 +57,7 @@ __all__ = [
     "run_small_strain_material_history",
     "simplify_uniaxial_history",
     "truncate_to_strain_domain",
+    "uniaxial_cycle_metrics",
     "uniaxial_stress_free_path",
     "uniaxial_stress_metrics",
     "validate_sample_partitions",

@@ -64,7 +64,7 @@ class XDEMReferenceStep:
                 "specification": self.spec.summary(),
                 "training": {
                     **asdict(self.options),
-                    "torch_version": torch.__version__,
+                    "torch_version": str(torch.__version__),
                     "resolved_device": outcome.device,
                 },
                 "integration_evidence": integration_evidence.summary(),
@@ -124,7 +124,7 @@ class XDEMReferenceStep:
                     "state_dict": outcome.model.state_dict(),
                     "specification": self.spec.summary(),
                     "training_options": asdict(self.options),
-                    "torch_version": torch.__version__,
+                    "torch_version": str(torch.__version__),
                 },
                 weights_path,
             )

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import csv
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import pairwise
 from math import isfinite, pi
+from pathlib import Path
 
 import numpy as np
 from agentfem import fracture
@@ -122,6 +124,24 @@ class MultiTipStressIntensityReport2D:
             if report.tip_id == selected:
                 return report
         raise KeyError(f"Unknown crack-tip report {selected!r}.")
+
+    def write_csv(self, path: str | Path) -> Path:
+        """Write one physical (not reference-normalized) row per active tip."""
+        output = Path(path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        columns = (
+            "crack_id", "tip_id", "K_I", "K_II", "J", "stress_intensity_unit",
+            "j_unit", "path_variation", "extraction_method",
+        )
+        with output.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow((*columns, "tip_status", "crack_fingerprint"))
+            for report in self.reports:
+                row = report.summary()
+                writer.writerow((
+                    *(row[key] for key in columns), row["status"], self.crack_fingerprint
+                ))
+        return output
 
     def summary(self) -> dict[str, object]:
         return {
@@ -350,8 +370,14 @@ def _tip_report(field, *, cracks, material, plan, tip_id, metadata):
             angular_count=plan.angular_count,
         )
         points = local @ rotation.T + np.asarray(tip.point, dtype=float)
-        actual_stress = _tensor_to_local(field.stress(points), rotation)
-        actual_gradient = _tensor_to_local(field.displacement_gradient(points), rotation)
+        # A rigid rotation has no continuum interaction integral, but its
+        # quadrature residual can dominate a nearly vanishing secondary mode.
+        if hasattr(field, "interaction_state"):
+            stress, gradient = field.interaction_state(points)
+        else:
+            stress, gradient = field.stress(points), field.displacement_gradient(points)
+        actual_stress = _tensor_to_local(stress, rotation)
+        actual_gradient = _tensor_to_local(gradient, rotation)
         for auxiliary, collection in (
             (auxiliary_i, mode_i),
             (auxiliary_ii, mode_ii),
@@ -390,7 +416,8 @@ def _tip_report(field, *, cracks, material, plan, tip_id, metadata):
 def _annulus_quadrature(inner, outer, *, radial_count, angular_count):
     radial_fraction = (np.arange(radial_count, dtype=float) + 0.5) / radial_count
     radial = np.sqrt(inner * inner + radial_fraction * (outer * outer - inner * inner))
-    angle = -pi + (np.arange(angular_count, dtype=float) + 0.5) * (2.0 * pi / angular_count)
+    # Exactly opposite signed angles about the crack extension line.
+    angle = (2.0 * np.arange(angular_count) + 1.0 - angular_count) * (pi / angular_count)
     rr, tt = np.meshgrid(radial, angle, indexing="ij")
     local = np.stack((rr * np.cos(tt), rr * np.sin(tt)), axis=-1).reshape(-1, 2)
     distance = np.linalg.norm(local, axis=1)

@@ -47,12 +47,15 @@ torch = pytest.importorskip("torch")
 safetensors = pytest.importorskip("safetensors.torch")
 
 
-def _bundle(tmp_path, *, channels=2):
+def _bundle(tmp_path, *, channels=2, modify=None, options=None, amend=None):
     root = tmp_path / "bundle"
     root.mkdir(parents=True)
     law = DENIM(channels=channels).double()
     weights = root / "weights.safetensors"
-    safetensors.save_file(law.state_dict(), str(weights))
+    state = law.state_dict()
+    if modify is not None:
+        modify(state)
+    safetensors.save_file(state, str(weights))
     manifest = denim_manifest(
         weights_sha256=file_sha256(weights),
         channels=channels,
@@ -60,6 +63,10 @@ def _bundle(tmp_path, *, channels=2):
         dataset_id="tests/material-paths",
         dataset_revision="fixed-dataset-revision",
     )
+    if options:
+        manifest["architecture"].update(options)
+    if amend is not None:
+        amend(manifest)
     manifest_path = root / "model.json"
     readme_path = root / "README.md"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -140,6 +147,101 @@ def _material(tmp_path, *, channels=2):
     provider = TorchConstitutiveProvider()
     material = provider.create(_spec(_bundle(tmp_path, channels=channels), channels=channels))
     return provider, material
+
+
+def test_double_weights_and_rng_survive_provider_loading(tmp_path):
+    from agentfem_learning.learned_constitutive.torch_runtime import TorchRuntime
+
+    def precise(state):
+        for value in state.values():
+            value.fill_(1.0 + 2.0**-36)
+
+    root = _bundle(tmp_path, modify=precise, options={"direction_iterations": 7})
+    bundle = load_model_bundle(root)
+    before = torch.get_rng_state()
+    material = load_denim_v1(bundle, TorchRuntime())
+    assert torch.equal(before, torch.get_rng_state())
+    for tensor in material.law.state_dict().values():
+        assert tensor.dtype == torch.float64
+        assert torch.all(tensor == 1.0 + 2.0**-36)
+    assert material.runtime_evidence()["integration_controls"]["direction_iterations"] == 7
+    bundle.weights_path.write_bytes(b"changed after verification")
+    with pytest.raises(ModelBundleError, match="changed"):
+        load_denim_v1(bundle, TorchRuntime())
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 1.0e60])
+def test_invalid_or_overflowing_weights_do_not_enter_cache(tmp_path, value):
+    from agentfem_learning.learned_constitutive.torch_runtime import TorchRuntime
+
+    root = _bundle(tmp_path, modify=lambda state: next(iter(state.values())).fill_(value))
+    with pytest.raises(ModelBundleError, match="weight"):
+        load_denim_v1(load_model_bundle(root), TorchRuntime(dtype="float32"))
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"channels": True},
+        {"direction_iterations": 0},
+        {"bisection_iterations": 2.5},
+        {"unsupported": 3},
+    ],
+)
+def test_denim_rejects_ambiguous_controls(tmp_path, option):
+    from agentfem_learning.learned_constitutive.torch_runtime import TorchRuntime
+
+    with pytest.raises(ModelBundleError, match="architecture"):
+        load_denim_v1(load_model_bundle(_bundle(tmp_path, options=option)), TorchRuntime())
+
+
+def test_runtime_rejects_unsupported_precision_and_device(monkeypatch):
+    from agentfem_learning.learned_constitutive.torch_runtime import (
+        TorchRuntime,
+        TorchRuntimeUnavailable,
+    )
+
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    with pytest.raises(TorchRuntimeUnavailable, match="float64"):
+        TorchRuntime(device="mps").resolve()
+    with pytest.raises(TorchRuntimeUnavailable, match="AFM-LEARNING-RUNTIME-001"):
+        TorchRuntime(device="meta").resolve()
+
+
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        "agentfem-learning>=999",
+        "other",
+        "not a requirement",
+        "agentfem-learning; os_name=='posix'",
+    ],
+)
+def test_provider_validates_offline_compatibility_before_loading(tmp_path, constraint):
+    root = _bundle(tmp_path, amend=lambda m: m.update(provider_compatibility=constraint))
+    provider = TorchConstitutiveProvider()
+    with pytest.raises(ModelBundleError, match="requires|requirement"):
+        provider.create(_spec(root))
+    with pytest.raises(ModelBundleError, match="requires|requirement"):
+        provider.evidence(_spec(root))
+    assert not provider._cache
+
+
+def test_debug_tangent_does_not_qualify_for_implicit_step(tmp_path):
+    root = _bundle(
+        tmp_path, amend=lambda m: m["capabilities"].update(tangent="finite_difference_debug")
+    )
+    with pytest.raises(ModelBundleError, match="capabilities"):
+        TorchConstitutiveProvider().create(_spec(root))
+
+
+def test_manifest_cannot_repeat_or_hide_bad_values(tmp_path):
+    root = _bundle(tmp_path, amend=lambda m: m.update(note={"nested": float("inf")}))
+    with pytest.raises(ModelBundleError, match="Non-finite"):
+        load_model_bundle(root)
+    (root / "model.json").write_text('{"x":{"a":1,"a":2}}')
+    with pytest.raises(ModelBundleError, match="Duplicate"):
+        load_model_bundle(root)
 
 
 def test_bundle_checksum_failure_is_fail_closed(tmp_path):
@@ -281,6 +383,48 @@ def test_scalar_batch_and_autodiff_tangent(tmp_path):
     assert evidence["offline_runtime"] is True
     assert evidence["framework"] == "pytorch"
     assert requested.is_dir()
+
+
+def test_plastic_reversal_tangent_uses_the_consistency_equation(tmp_path):
+    _, material = _material(tmp_path, channels=3)
+    schema = material.state_schema
+
+    def request(old,new,state):
+        return SmallStrainMaterialPointInput(
+            strain_old=old, strain_new=new, state_old=state,
+            time=1.,time_increment=1.,state_schema=schema,
+            parameter_schema=material.parameter_schema,
+            parameters={"young":190e9,"poisson":0.3,"yield_stress":280e6},
+        )
+
+    strain = np.diag([0.005, -0.002, -0.001])
+    first = material.update(request(np.zeros((3,3)),strain,schema.initial_state()))
+    reverse = -strain
+    reverse[0,1]=reverse[1,0]=0.0012
+    point = request(strain,reverse,first.state_new)
+    check = check_small_strain_material_tangent(material,point,relative_step=1.e-8,tolerance=2.e-5)
+    assert check.accepted,check.summary()
+    expected = material.update(point)
+    assert expected.diagnostics["plastic_increment"] > 0
+    with torch.inference_mode():
+        repeated = material.update(point)
+    np.testing.assert_allclose(repeated.consistent_tangent,expected.consistent_tangent)
+    assert material.runtime_evidence()["integration_controls"]["return_mapping"] == "bracket_secant_implicit_v1"
+
+
+def test_unconverged_root_cannot_supply_an_implicit_tangent(tmp_path):
+    from agentfem_learning.learned_constitutive.torch_runtime import TorchRuntime
+
+    bundle = load_model_bundle(_bundle(tmp_path, options={"bisection_iterations":1}))
+    material = load_denim_v1(bundle,TorchRuntime())
+    point = SmallStrainMaterialPointInput(
+        strain_old=np.zeros((3,3)),strain_new=np.diag([.01,-.005,-.005]),
+        time=1.,time_increment=1.,state_old=material.state_schema.initial_state(),
+        state_schema=material.state_schema,parameter_schema=material.parameter_schema,
+        parameters={"young":190e9,"poisson":.3,"yield_stress":280e6},
+    )
+    with pytest.raises(RuntimeError,match="consistency root"):
+        material.update(point)
 
 
 def test_elastic_origin_tangent_is_finite(tmp_path):

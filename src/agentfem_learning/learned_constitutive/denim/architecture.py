@@ -196,6 +196,30 @@ def _candidate_update(
     )
 
 
+@torch.no_grad()
+def _root(trial_function, plastic, shear, residual_at, iterations):
+    """Bracket by sign, then interpolate the final bracket for a sub-bin root.
+
+    The search decisions are not derivatives of the consistency equation.
+    Freeze them even under forward-mode transforms.
+    """
+    lower = torch.zeros_like(trial_function)
+    upper = 2.0 * F.relu(trial_function) / (3.0 * shear).clamp_min(1.0) + 1.0e-14
+    for _ in range(16):
+        residual = residual_at(upper)
+        upper = torch.where(plastic & (residual > 0.0), 2.0 * upper, upper)
+    for _ in range(iterations):
+        middle = 0.5 * (lower + upper)
+        residual = residual_at(middle)
+        lower = torch.where(plastic & (residual > 0.0), middle, lower)
+        upper = torch.where(plastic & (residual <= 0.0), middle, upper)
+    left, right = residual_at(lower), residual_at(upper)
+    gap = left - right
+    weight = torch.where(gap > 0, left / gap.clamp_min(torch.finfo(gap.dtype).tiny), 0.5)
+    root = lower + weight.clamp(0.0, 1.0) * (upper - lower)
+    return torch.where(plastic, root, torch.zeros_like(root)).detach()
+
+
 def advance(
     strain,
     state,
@@ -207,7 +231,7 @@ def advance(
     bisection_iterations=28,
     direction_iterations=6,
 ):
-    """Advance a vectorized batch by one strain-controlled increment."""
+    """Advance a batch. First derivatives use consistency on the active branch."""
 
     trial = elastic_stress(strain, state.plastic_strain, young, poisson)
     trial_dev = deviatoric(trial)
@@ -216,33 +240,27 @@ def advance(
     trial_function = von_mises(shifted) - radius
     plastic = trial_function > yield_stress.clamp_min(1.0) * 1.0e-12
     shear = young / (2.0 * (1.0 + poisson))
-    lower = torch.zeros_like(trial_function)
-    upper = 2.0 * F.relu(trial_function) / (3.0 * shear).clamp_min(1.0) + 1.0e-14
-    for _ in range(16):
-        residual, *_ = _candidate_update(
+
+    def residual_at(value):
+        return _candidate_update(
             trial_dev,
             state,
-            upper,
+            value,
             shear,
             yield_stress,
             law,
             direction_iterations=direction_iterations,
-        )
-        upper = torch.where(plastic & (residual > 0.0), 2.0 * upper, upper)
-    for _ in range(bisection_iterations):
-        middle = 0.5 * (lower + upper)
-        residual, *_ = _candidate_update(
-            trial_dev,
-            state,
-            middle,
-            shear,
-            yield_stress,
-            law,
-            direction_iterations=direction_iterations,
-        )
-        lower = torch.where(plastic & (residual > 0.0), middle, lower)
-        upper = torch.where(plastic & (residual <= 0.0), middle, upper)
-    increment = torch.where(plastic, 0.5 * (lower + upper), torch.zeros_like(lower))
+        )[0]
+
+    increment = _root(trial_function, plastic, shear, residual_at, bisection_iterations)
+    if not torch.is_inference_mode_enabled():
+        # For R(e,p(e))=0, dp/de = -R_e/R_p. Each point's residual is
+        # independent, so a single all-ones JVP yields the diagonal R_p.
+        # Keep the primal root identical inside and outside inference mode.
+        value, slope = torch.func.jvp(residual_at, (increment,), (torch.ones_like(increment),))
+        derivative = torch.where(plastic, slope.detach(), -torch.ones_like(slope))
+        correction = (value - value.detach()) / derivative
+        increment = increment - torch.where(plastic, correction, torch.zeros_like(correction))
     residual, direction, memories, recovery, moduli = _candidate_update(
         trial_dev,
         state,

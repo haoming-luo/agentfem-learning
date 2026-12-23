@@ -366,7 +366,7 @@ def test_failed_path_plan_refines_retrains_and_rechecks_independent_cases():
     assert rechecked.status == "passed"
 
 
-def test_gino_trains_across_registered_geometries_and_reloads(tmp_path):
+def test_gino_trains_across_registered_geometries_and_reloads(tmp_path, monkeypatch):
     _activate_extension()
     training = _dataset([0.8, 0.9, 1.0, 1.1], prefix="train")
     validation = _dataset([0.85, 1.05], prefix="validation")
@@ -390,9 +390,9 @@ def test_gino_trains_across_registered_geometries_and_reloads(tmp_path):
         n_layers=1,
         input_radius=0.8,
         output_radius=0.8,
-        epochs=2,
+        epochs=30,
         batch_size=2,
-        patience=2,
+        patience=15,
         device="cpu",
         relative_l2_tolerance=10.0,
         seed=17,
@@ -401,6 +401,15 @@ def test_gino_trains_across_registered_geometries_and_reloads(tmp_path):
 
     assert result.metadata["capability"]["supports_geometry_varying_meshes"] is True
     assert result.metadata["geometry"]["batching"].startswith("exact_geometry_groups")
+    claims = {claim.name: claim for claim in result.verification.claims}
+    assert claims["independent_test_error"].actual == result.quantity(
+        "test_maximum_case_relative_l2_error"
+    )
+    assert result.metadata["data_quality"]["partition_fingerprints"] == {
+        "training": training.fingerprint,
+        "validation": validation.fingerprint,
+        "test": test.fingerprint,
+    }
     assert result.quantity("training_geometry_count") == 4.0
     assert result.quantity("validation_geometry_count") == 2.0
     assert result.quantity("validation_relative_l2_error") >= 0.0
@@ -416,6 +425,7 @@ def test_gino_trains_across_registered_geometries_and_reloads(tmp_path):
     claims = {claim.name: claim for claim in result.verification.claims}
     assert set(claims) == {
         "operator_dataset_integrity",
+        "independent_test_error",
         "held_out_field_error",
         "geometry_transfer",
         "output_query_transfer",
@@ -441,11 +451,87 @@ def test_gino_trains_across_registered_geometries_and_reloads(tmp_path):
     assert provenance.verify_manifest(output / "result.json").verified is True
     manifest = json.loads((output / "result.json").read_text(encoding="utf-8"))
     assert manifest["metadata"]["method"] == "gino"
+    from copy import deepcopy
+
+    from agentfem_learning.neural_operators.deployment import _check_training_record
+
+    _check_training_record(manifest)
+    for name in ("geometry_transfer", "output_query_transfer"):
+        inconsistent = deepcopy(manifest)
+        transfer = next(c for c in inconsistent["verification"]["claims"] if c["name"] == name)
+        transfer["actual"] += 1.0
+        with pytest.raises(ValueError, match="field evidence"):
+            _check_training_record(inconsistent)
+    inconsistent = deepcopy(manifest)
+    transfer = next(
+        c for c in inconsistent["verification"]["claims"] if c["name"] == "output_query_transfer"
+    )
+    transfer["actual"] *= 0.5
+    next(
+        q for q in inconsistent["quantity_records"] if q["name"] == transfer["observable"]
+    )["value"] = transfer["actual"]
+    with pytest.raises(ValueError, match="does not cover"):
+        _check_training_record(inconsistent)
+    legacy = deepcopy(manifest)
+    legacy["verification"]["claims"] = [
+        c for c in legacy["verification"]["claims"] if c["name"] != "independent_test_error"
+    ]
+    with pytest.raises(ValueError, match="not accepted"):
+        _check_training_record(legacy)
+    del legacy["metadata"]["data_quality"]["partition_fingerprints"]
+    _check_training_record(legacy)
+    metric = next(
+        q for q in legacy["quantity_records"] if q["name"] == "test_maximum_case_relative_l2_error"
+    )
+    metric["value"] += 1
+    with pytest.raises(ValueError, match="does not cover"):
+        _check_training_record(legacy)
     held_out = np.load(output / "held_out_fields.npz")
     assert held_out["input_geometry"].shape == (2, 16, 2)
     assert held_out["output_queries"].shape == (2, 16, 2)
 
-    predictor = load_predictor(output / "operator_state.pt")
+    import hashlib
+    from unittest.mock import Mock
+
+    import torch
+
+    state_path = output / "operator_state.pt"
+    read = Mock(wraps=torch.load)
+    monkeypatch.setattr(torch, "load", read)
+    rng = torch.random.get_rng_state()
+    with pytest.raises(ValueError, match="integrity"):
+        load_predictor(state_path, expected_sha256="0" * 64)
+    read.assert_not_called()
+    predictor = load_predictor(state_path, expected_sha256=hashlib.sha256(state_path.read_bytes()).hexdigest())
+    read.assert_called_once()
+    assert read.call_args.kwargs["weights_only"] is True
+    assert torch.equal(rng, torch.random.get_rng_state())
+    collapsed = validation.coordinates["queries"].copy()
+    collapsed[:, -1] = collapsed[:, -2] + 1e-10
+    with pytest.raises(ValueError, match="Distinct queries collapse"):
+        predictor.predict(
+            {"source": validation.fields["source"]},
+            input_geometry=validation.coordinates["nodes"],
+            output_queries=collapsed,
+        )
+    with pytest.raises(ValueError, match="real numeric"):
+        predictor.predict(
+            {"source": validation.fields["source"].astype(complex) + 1j},
+            input_geometry=validation.coordinates["nodes"],
+            output_queries=validation.coordinates["queries"],
+        )
+    with pytest.raises(ValueError, match="real numeric"):
+        predictor.predict(
+            {"source": validation.fields["source"]},
+            input_geometry=validation.coordinates["nodes"].astype(complex) + 1j,
+            output_queries=validation.coordinates["queries"],
+        )
+    with pytest.raises(ValueError, match="channel count"):
+        predictor.predict(
+            {"source": np.ones((2, 2, 16))},
+            input_geometry=validation.coordinates["nodes"],
+            output_queries=validation.coordinates["queries"],
+        )
     predicted = predictor.predict(
         {"source": validation.fields["source"]},
         input_geometry=validation.coordinates["nodes"],
@@ -453,6 +539,34 @@ def test_gino_trains_across_registered_geometries_and_reloads(tmp_path):
     )
     assert predicted["temperature_rise"].shape == (2, 1, 16)
     assert np.isfinite(predicted["temperature_rise"]).all()
+
+    if hasattr(learning, "FieldSignature"):
+        from agentfem_learning.neural_operators import load_operator
+
+        operator = load_operator(
+            output / "result.json", domain=lambda q: q["input_geometry"].shape == (2, 16, 2),
+            expected_seal=manifest["provenance_seal"]["seal_id"],
+        )
+        coordinates = tuple(
+            learning.FieldEncoding(
+                name, "coordinate", "1", components=("x", "y"),
+                shape=(2, 16), representation="point_samples",
+                mesh_policy="registered_mesh_family", metadata={"coordinate_system": "cartesian"},
+            )
+            for name in ("nodes", "queries")
+        )
+        problem = learning.FieldSignature(
+            inputs=specification.inputs + coordinates, outputs=specification.outputs,
+            layout="rectangle-v1",
+        )
+        bound = operator.bind(
+            problem, boundary_encoding=specification.boundary_encoding, domain_revision="pair-v1"
+        )
+        physical = {
+            "source": validation.fields["source"],
+            **{k: v.swapaxes(1, 2) for k, v in validation.coordinates.items()},
+        }
+        np.testing.assert_allclose(bound(physical)["temperature_rise"], predicted["temperature_rise"])
 
     input_permutation = np.arange(16)[::-1]
     output_permutation = np.roll(np.arange(16), 5)
@@ -537,6 +651,121 @@ def test_gino_native_geometry_batch_and_fail_closed_contracts():
         )
 
 
+def test_point_numbering_cannot_create_independent_geometry_or_test_evidence():
+    from dataclasses import replace
+
+    from agentfem_learning.neural_operators.neuraloperator.gino import (
+        _coordinate_fingerprints,
+        _geometry_groups,
+    )
+
+    train = _dataset([0.8, 1.0, 1.1], prefix="fit")
+    val = _dataset([0.9, 1.2], prefix="validation")
+    nodes, queries = val.coordinates["nodes"], val.coordinates["queries"]
+    p, q = np.arange(16)[::-1], np.roll(np.arange(16), 3)
+    permuted = replace(
+        val, case_ids=("a", "b"),
+        coordinates={"nodes": nodes[:, p], "queries": queries[:, q]},
+        fields={
+            "source": val.fields["source"][:, :, p],
+            "temperature_rise": val.fields["temperature_rise"][:, :, q],
+        },
+    )
+    assert _coordinate_fingerprints(nodes) == _coordinate_fingerprints(nodes[:, p])
+    assert len(_geometry_groups(np.vstack([nodes, nodes[:, p]]), np.vstack([queries, queries]))) == 4
+    with pytest.raises(ValueError, match="validation and test partitions share 2"):
+        train_gino(
+            _specification(), train, _options(epochs=1),
+            validation_dataset=val, test_dataset=permuted,
+        )
+    with pytest.raises(ValueError, match="training and validation partitions share 2"):
+        train_gino(_specification(), val, _options(epochs=1), validation_dataset=permuted)
+
+
+def test_field_components_cannot_be_renamed_at_validation():
+    from dataclasses import replace
+
+    train = _dataset([0.8, 1.0, 1.1], prefix="fit")
+    val = _dataset([0.9, 1.2], prefix="validation")
+    bad = replace(
+        val, encodings=tuple({**enc, "components": ["another"]} for enc in val.encodings)
+    )
+    with pytest.raises(ValueError, match="component order"):
+        train_gino(_specification(), train, _options(epochs=1), validation_dataset=bad)
+
+
+def test_collocated_queries_with_conflicting_labels_are_rejected():
+    from dataclasses import replace
+
+    train = _dataset([0.8, 1.0, 1.1], prefix="fit")
+    points = train.coordinates["queries"].copy()
+    points[:, 5] = points[:, 0]
+    ambiguous = replace(train, coordinates={**train.coordinates, "queries": points})
+    with pytest.raises(ValueError, match="Identical GINO queries"):
+        train_gino(_specification(), ambiguous, _options(epochs=1))
+
+
+def test_gino_detects_effective_replica_even_with_reordered_points():
+    from dataclasses import replace
+
+    train = _dataset([0.8, 1.0, 1.1], prefix="fit")
+    val = _dataset([1.0], prefix="val")
+    nodes = val.coordinates["nodes"].copy()
+    nodes[:, -1, 0] += 1e-10
+    val = replace(
+        val, coordinates={"nodes": nodes[:, ::-1], "queries": val.coordinates["queries"]},
+        fields={**val.fields, "source": val.fields["source"][:, :, ::-1]},
+    )
+    with pytest.raises(ValueError, match="collision after normalization at float32"):
+        train_gino(_specification(), train, _options(epochs=1), validation_dataset=val)
+    # A different load gives a new input, but no new geometry at float32.
+    val = replace(val, fields={k: 2 * v for k, v in val.fields.items()})
+    outcome = train_gino(_specification(), train, _options(epochs=1), validation_dataset=val)
+    assert not outcome.geometry_transfer
+    assert outcome.data_quality["model_inputs"]["dtype"] == "float32"
+
+
+def test_gino_refuses_query_collapse_in_test():
+    from dataclasses import replace
+
+    train = _dataset([0.8, 1.0, 1.1], prefix="fit")
+    val = _dataset([0.95], prefix="val")
+    test = _dataset([0.85], prefix="test")
+    complex_test = replace(
+        test, fields={**test.fields, "temperature_rise": test.fields["temperature_rise"] + 1j}
+    )
+    with pytest.raises(ValueError, match="real numeric"):
+        train_gino(
+            _specification(), train, _options(epochs=1),
+            validation_dataset=val, test_dataset=complex_test,
+        )
+    queries = test.coordinates["queries"].copy()
+    queries[:, -1] = queries[:, -2] + 1e-10
+    test = replace(test, coordinates={**test.coordinates, "queries": queries})
+    with pytest.raises(ValueError, match="Distinct queries collapse"):
+        train_gino(
+            _specification(), train, _options(epochs=1),
+            validation_dataset=val, test_dataset=test,
+        )
+
+
+def test_reordered_queries_are_not_new_queries_even_with_new_loads():
+    from dataclasses import replace
+
+    train = _dataset([0.8, 1.0, 1.1], prefix="fit")
+    val = _dataset([0.9, 1.2], prefix="validation")
+    test = _dataset([1.0], prefix="test")
+    test = replace(
+        test,
+        coordinates={k: v[:, ::-1] for k, v in test.coordinates.items()},
+        fields={k: 2 * v[:, :, ::-1] for k, v in test.fields.items()},
+    )
+    outcome = train_gino(
+        _specification(), train, _options(epochs=1), validation_dataset=val, test_dataset=test
+    )
+    assert not outcome.output_query_transfer
+
+
 def test_gino_automatic_split_keeps_duplicate_inputs_partition_atomic():
     dataset = _dataset([0.8, 0.8, 1.0, 1.0, 1.2, 1.2], prefix="replica")
     outcome = train_gino(
@@ -557,6 +786,82 @@ def test_gino_automatic_split_keeps_duplicate_inputs_partition_atomic():
     assert train_scales.isdisjoint(validation_scales)
     assert outcome.metrics["training_unique_operator_input_count"] == 2.0
     assert outcome.metrics["validation_unique_operator_input_count"] == 1.0
+
+
+def test_gino_training_shape_is_not_a_query_transfer():
+    train = _query_dataset([0.8, 1.2], prefix="train", output_side=5)
+    with pytest.raises(ValueError, match="temperature_rise.*training shape"):
+        train_gino(_specification(), train, _options(epochs=1))
+
+
+def test_registered_mean_uses_only_training_points_and_survives_reload(tmp_path):
+    from dataclasses import replace
+
+    import torch
+
+    def aligned(scales, label):
+        data = _dataset(scales, prefix=label)
+        q = np.repeat(data.coordinates["queries"][:1], len(scales), axis=0)
+        y = q[:, :, 1] * 100 + np.asarray(scales)[:, None]
+        q[1] = q[1, ::-1]
+        y[1] = y[1, ::-1]
+        return replace(data, fields={**data.fields, "temperature_rise": y[:, None]},
+                       coordinates={**data.coordinates, "queries": q})
+
+    training = aligned([1.0, 0.9, 1.1], "train")
+    validation = aligned([1.2, 0.8], "dev")
+    # Keep exactly the same query set; only input geometry changes.
+    queries = training.coordinates["queries"][:2].copy()
+    validation = replace(validation, coordinates={**validation.coordinates, "queries": queries},
+                         fields={**validation.fields, "temperature_rise":
+                                 (queries[:, :, 1] * 100 + np.array([1.2, 0.8])[:, None])[:, None]})
+    spec = _specification()
+    opts = _options(output_centering="registered")
+    run = train_gino(spec, training, opts, validation_dataset=validation)
+    stats = run.output_statistics
+    np.testing.assert_allclose(stats.offsets(queries)[:, :, 0], queries[:, :, 1] * 100 + 1)
+    np.testing.assert_allclose(stats.scale, np.std([1., .9, 1.1]))
+    assert run.geometry_transfer and not run.output_query_transfer
+    run.write(tmp_path, specification=spec, dataset=training)
+    checkpoint = tmp_path / "operator_state.pt"
+    restored = load_predictor(checkpoint)
+    x = {"source": validation.fields["source"]}
+    nodes = validation.coordinates["nodes"]
+    y = restored.predict(x, input_geometry=nodes, output_queries=queries)
+    expected = run.predictions["temperature_rise"]
+    np.testing.assert_allclose(y["temperature_rise"], expected)
+    z = restored.predict(x, input_geometry=nodes, output_queries=queries[:, ::-1])
+    np.testing.assert_allclose(z["temperature_rise"][:, :, ::-1], expected, atol=1e-5)
+    wrong = queries.copy()
+    wrong[1, 0, 0] += 1.e-10
+    with pytest.raises(ValueError, match="registered query coordinates"):
+        restored.predict(x, input_geometry=nodes, output_queries=wrong)
+    with pytest.raises(ValueError, match="complete registered"):
+        restored.predict(x, input_geometry=nodes, output_queries=queries[:, :-1])
+    state = torch.load(checkpoint, weights_only=True)
+    state["output_statistics"]["registered_queries"].reverse()
+    torch.save(state, tmp_path / "bad.pt")
+    with pytest.raises(ValueError, match="distinct, sorted"):
+        load_predictor(tmp_path / "bad.pt")
+
+
+def test_registered_mean_never_guesses_correspondence():
+    from dataclasses import replace
+
+    from agentfem_learning.neural_operators.neuraloperator.gino import _PointStatistics
+
+    with pytest.raises(ValueError, match="output_centering"):
+        _options(output_centering="automatic")
+    with pytest.raises(ValueError, match="distinct"):
+        _PointStatistics.fit(np.zeros((2, 3, 1)), registered_queries=np.ones((2, 3, 2)))
+    train = _dataset([0.8, 1.2], prefix="train")
+    val = _dataset([0.9, 1.1], prefix="validation")
+    opts = _options(output_centering="registered")
+    with pytest.raises(ValueError, match="one output query set"):
+        train_gino(_specification(), train, opts, validation_dataset=val)
+    spec = replace(_specification(), required_checks=("output_query_transfer",))
+    with pytest.raises(ValueError, match="cannot support"):
+        train_gino(spec, train, opts, validation_dataset=val)
 
 
 def test_gino_rejects_contradictory_duplicate_operator_labels():

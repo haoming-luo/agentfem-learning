@@ -37,10 +37,14 @@ class TorchRuntime:
         if self.dtype not in {"float32", "float64"}:
             raise ValueError("Torch constitutive dtype must be float32 or float64.")
         device = torch.device(self.device)
+        if device.type not in {"cpu", "cuda", "mps"}:
+            raise TorchRuntimeUnavailable("Expected a CPU, CUDA or MPS device.")
         if device.type == "cuda" and not torch.cuda.is_available():
             raise TorchRuntimeUnavailable("CUDA was requested but is unavailable.")
         if device.type == "mps" and not torch.backends.mps.is_available():
             raise TorchRuntimeUnavailable("MPS was requested but is unavailable.")
+        if device.type == "mps" and self.dtype == "float64":
+            raise TorchRuntimeUnavailable("MPS does not support float64. Use CPU for float64.")
         return torch, device, getattr(torch, self.dtype)
 
     def summary(self) -> dict[str, object]:

@@ -19,6 +19,11 @@ case fingerprints, partitions, evidence and result custody.  The companion
 owns conversion to NeuralOperator tensors, geometry grouping, training and
 reloadable inference.  NeuralOperator owns the GINO architecture.
 
+Across partitions, [label definitions](neural_operators.md#what-does-a-label-mean)
+also fix where fields are sampled and how they are processed. For example,
+the heat demonstration predicts temperature **rise** relative to 300 K, not
+absolute temperature. Recreate all splits together when adding such metadata.
+
 ## Three geometries, three meanings
 
 GINO uses three coordinate objects that must remain distinct:
@@ -81,10 +86,20 @@ fields, parameters, input coordinates, and output-query coordinates.
 It reports both the number of files/cases and the number of unique mappings.
 Exact replicas remain visible rather than being silently discarded.
 
+For evidence, input features follow their nodes and output labels follow
+their queries into separate canonical orders. Renumbering nodes, queries,
+or both cannot create independent samples or demonstrate geometry or query
+transfer. Training batches still preserve the original array order. Repeated
+query coordinates with different labels require another distinguishing
+input (for instance a crack-side encoding) and are not supported here.
+
 Automatic train/validation splitting is performed on these input-identity
 groups, so replicas of one physical mapping cannot leak into both partitions.
 Explicit validation and test datasets are rejected when they contain an exact
-training-input replica. If one exact declared input maps to materially
+training-input replica. Validation and test must also be mutually disjoint.
+Duplicate-label errors are normalized separately for each field, so a
+large stress scale cannot hide a displacement discrepancy. If one exact
+declared input maps to materially
 different output labels, training fails and asks for the missing physical
 field or parameter; averaging contradictory supervision would change the
 scientific problem.
@@ -112,8 +127,9 @@ change.  Held-out evidence distinguishes at least:
 - a new topology or geometric class.
 
 Aggregate held-out error is not sufficient evidence for a continuous design
-space.  The provider-owned held-out claim accepts against the maximum per-case
-relative L2 error and reports the global, median, 95th-percentile, and
+space.  The provider-owned held-out claim accepts against the maximum
+relative L2 across cases and separately normalized output fields. It reports
+the worst field-wise global error, median and 95th-percentile case maxima, and
 per-output metrics separately.  A promoted varying-geometry case must also
 evaluate one or more dense, independent parameter paths.  AgentFEM-Learning's
 `parameter_path_reliability_check(...)` reports the worst per-case physical

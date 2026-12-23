@@ -21,6 +21,7 @@ classifiers = [
 dependencies = [
   "agentfem>=0.3.7.dev0",
   "numpy>=1.26",
+  "packaging>=23",
 ]
 
 [project.optional-dependencies]

@@ -47,7 +47,15 @@ def test_material_point_golden_accepts_only_fixed_identity_and_response():
         "stress": [[[0.0] * 3 for _ in range(3)] for _ in range(golden["steps"])],
         "peeq": [0.0] * golden["steps"],
     }
+    assert not evaluate_material_point(record, contract).accepted
+    record["stress"][-1][0][0] = record["maximum_absolute_stress_mpa"] * 1e6
+    record["peeq"][-1] = record["final_peeq"]
     assert evaluate_material_point(record, contract).accepted
+    healed = deepcopy(record)
+    healed["peeq"][-2] = 0.1
+    assert not evaluate_material_point(healed, contract).accepted
+    invalid = {**record, "maximum_yield_residual_pa": False}
+    assert not evaluate_material_point(invalid, contract).accepted
     altered = deepcopy(record)
     altered["runtime"]["dataset_revision"] = "latest"
     assert not evaluate_material_point(altered, contract).accepted
@@ -132,6 +140,9 @@ def test_nonproportional_gate_requires_refinement_covariance_and_scope():
     unresolved = deepcopy(record)
     unresolved["refinement"]["stress_relative_l2"] = 0.2
     assert not evaluate_nonproportional_path(unresolved, contract).accepted
+    for invalid in (-0.01, False):
+        unresolved["refinement"]["stress_relative_l2"] = invalid
+        assert not evaluate_nonproportional_path(unresolved, contract).accepted
 
 
 def test_tension_torsion_path_preserves_exact_knots_under_refinement():
@@ -150,6 +161,9 @@ def test_structural_convergence_gate_uses_reaction_not_singular_peak():
     case = {
         "cells_per_axis": [4, 1, 1],
         "increments": 16,
+        "accepted_increments": 16,
+        "maximum_peeq": 0.01,
+        "reaction_y": -100.0,
         "status": "completed",
         "converged": True,
         "applicability_counts": {"in_domain": 24},
@@ -161,7 +175,12 @@ def test_structural_convergence_gate_uses_reaction_not_singular_peak():
         "axes": {
             "mesh": [
                 {**deepcopy(case), "cells_per_axis": [4, 1, 1]},
-                {**deepcopy(case), "cells_per_axis": [8, 2, 2]},
+                {
+                    **deepcopy(case),
+                    "cells_per_axis": [8, 2, 2],
+                    "reaction_y": -99.0,
+                    "maximum_peeq": 0.005,
+                },
                 {**deepcopy(case), "cells_per_axis": [12, 3, 3]},
             ],
             "increment": [
@@ -169,11 +188,15 @@ def test_structural_convergence_gate_uses_reaction_not_singular_peak():
                     **deepcopy(case),
                     "cells_per_axis": [12, 3, 3],
                     "increments": 4,
+                    "accepted_increments": 4,
                 },
                 {
                     **deepcopy(case),
                     "cells_per_axis": [12, 3, 3],
                     "increments": 8,
+                    "accepted_increments": 8,
+                    "reaction_y": -99.9,
+                    "maximum_peeq": 0.00998,
                 },
                 {**deepcopy(case), "cells_per_axis": [12, 3, 3]},
             ],
@@ -190,3 +213,20 @@ def test_structural_convergence_gate_uses_reaction_not_singular_peak():
     unconverged = deepcopy(record)
     unconverged["convergence"]["mesh_reaction_last_two_relative_change"] = 0.2
     assert not evaluate_structural_convergence(unconverged, contract).accepted
+    for key, value in (
+        ("reaction_y", -50.0),
+        ("maximum_peeq", 0.09),
+        ("increments", 7),
+        ("accepted_increments", 7),
+        ("cells_per_axis", [4, 1, 1]),
+        ("applicability_counts", {"in_domain": 6, "warning": -1, "invalid": 1}),
+    ):
+        stale = deepcopy(record)
+        stale["axes"]["increment"][1][key] = value
+        assert not evaluate_structural_convergence(stale, contract).accepted
+    duplicate = deepcopy(record)
+    duplicate["axes"]["increment"][-1]["status"] = "failed"
+    assert not evaluate_structural_convergence(duplicate, contract).accepted
+    missing = deepcopy(record)
+    missing["axes"]["increment"].pop()
+    assert not evaluate_structural_convergence(missing, contract).accepted

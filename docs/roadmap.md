@@ -4,6 +4,31 @@ AgentFEM-Learning is an optional companion, not the only route from AgentFEM
 to machine learning. A user-owned model must remain executable through the
 core `model.step(target=spec, executor=...)` boundary.
 
+## Evidence gates
+
+1. Packaging: run installed-wheel checks on the released core and main.
+   Require the paired development core for [guarded inference](deployment.md).
+2. Operators: use the heat campaign as a regression, not a performance claim.
+   The [structural comparison](../examples/structural_transfer/README.md)
+   now freezes POD, MLP, registered FNO and eligible GINO comparisons before
+   generating reference labels. Plate, bracket and pipe are **separate**
+   families: unseen sizes, not unseen topologies. Include transfer across
+   probe grids, local error and measured amortization in any promotion.
+   For [initial guesses](../examples/checked_starts/transfer.md), charge
+   nonmatching-mesh transfer and test new topology separately. An accurate
+   seed does not establish a wall-time benefit. Keep model starts opt-in.
+   [Model replacement](../examples/model_releases) now exercises reviewed
+   local activation, withdrawal and rollback. A rehearsal by maintainers
+   is not independent third-party adoption.
+3. Materials: separate specimen groups before calibration. Compare native
+   plasticity and learned candidates; require untouched experimental histories,
+   consistent tangents, rollback/restart and structural reaction evidence.
+4. Fracture: keep propagation disabled until traction-driven single and
+   interacting cracks pass on every active tip across seeds and refinements.
+5. Evaluate DeepONet, graph operators, transient reduced models, inverse
+   problems, uncertainty and multi-fidelity acquisition only on problems
+   with an independent reference and a competitive simple baseline.
+
 ## Release foundation
 
 1. Keep the Williams Mode-III XDEM case as the provider, packaging, artifact,
@@ -27,14 +52,15 @@ core `model.step(target=spec, executor=...)` boundary.
   Williams enrichment, arbitrary straight-tip orientation, independent energy
   integration, and ring-resolved SIF/J now run through one AgentFEM Step. The
   common interaction integral is checked
-  first against exact fields and an ordinary P2 FEM center crack. Remaining
+  first against exact fields and an ordinary P2 FEM center crack. The
   finite-domain displacement/traction adapter now executes through a separate
   `experimental_solver` provider. The public Benvenuti et al. mixed-mode
   extended patch test now runs with a boundary-terminating crack, one explicit
   active tip, exact spatial Dirichlet enforcement, independently extracted
   `K_I/K_II`, and physics-quality checks. It is patch-test evidence, not a
-  predictive finite-domain validation; the traction-driven Griffith limit
-  remains the next solver gate. A topology-aware, locally adaptive cut-cell rule now gives every
+  predictive finite-domain validation. The separate remote-traction
+  Griffith study below checks the effect of increasing the domain, not
+  asymmetric or mixed-mode interaction. A locally adaptive cut-cell rule gives every
   training, validation, and refinement point an explicit crack-side identity,
   preserves area, and records independent grid fingerprints.
 - **Milestone B -- static multi-crack fields (experimental solver
@@ -120,7 +146,7 @@ core `model.step(target=spec, executor=...)` boundary.
   initial Campaigns and later acquisitions share case identity, provenance,
   field shape and scientific-contract checks. Problem code owns only the
   scientifically meaningful extraction from one solver outcome.
-- Complete GINO promotion with a real varying-geometry FEM case, independent
+- Complete GINO promotion beyond the registered heat and structural cases, independent
   output-query transfer, physics checks, cold installed-
   wheel reload and measured CPU/accelerator resource bounds. Add case-indexed
   ragged storage before claiming variable point counts; never pad irregular
@@ -187,9 +213,10 @@ diagnostic evidence, not a benchmark pass.
 |---|---|---|
 | finite-domain mixed Mode I/II | public X-VEM extended patch test accepted | hard spatial boundary, one active tip, `K_I/K_II`, path, traction and equilibrium checks pass; classified as patch evidence |
 | finite center-crack kinematics | public Westergaard extended patch test accepted | both active tips recover normalized `K_I` within 0.1%; equilibrium, face traction, energy refinement and independent SIF agreement pass |
-| interacting two-crack field | exact four-tip collinear reference registered | one result must reproduce all four tips; no averaging across tips |
+| interacting two-crack field | symmetric elastic-sheet candidate compared at half-span 20 | four independently checked tips, including ordering; other geometries remain experimental |
+| remote traction domain sensitivity | two separate three-size sweeps | Griffith and Denda reference discrepancies decreased at each tip at fixed spacing within each sweep |
 | cut-domain integration | implemented and regression-tested | area-conserving regular/cut/tip cells, one-sided point identity, distinct training/validation/refinement fingerprints |
-| multi-axis numerical stability | executable bounded-memory audit | network, quadrature, seed, and ring axes must each pass |
+| multi-axis numerical stability | [five-axis symmetric sensitivity study](xdem_fracture_contract.md#separating-approximation-and-extraction-errors) | width, integration density, seed, tiling and ring checks passed for that configuration |
 | discontinuous visualization | implemented and regression-tested | one VTU, duplicated crack-face nodes, explicit `CrackSide` and `CrackId` |
 | independent SIF cross-check | implemented and regression-tested | interaction integral and zero-radius COD extrapolation must agree within the declared internal contract |
 | crack growth | intentionally unopened | all previous gates must pass first |
@@ -204,19 +231,27 @@ published X-VEM and exact Westergaard problems are intentionally classified as
 extended patch tests because analytic fields supply admissible interior
 liftings. The latter recovers both normalized center-crack `K_I` values as
 0.99924; equilibrium, crack-face traction, energy refinement, path and
-independent COD checks all pass. The separate traction-driven Griffith
-prediction remains closed: its analytic two-sheet representation reaches
-normalized `K_I` about 0.84 with about 1% path variation, but crack-face
-traction remains about 75%. The next predictive milestone is a traction-free
-correction that does not suppress the physical crack response, followed by
-domain-size convergence and the four-tip collinear-crack reference.
+independent COD checks all pass. The original two-sheet traction-driven
+model reached normalized `K_I` about 0.84 but failed the face traction gate.
+The localized-sheet variant with a face residual penalty is a separate
+candidate. The optional mirror projection is restricted to geometrically
+symmetric midline cracks under paired normal loads. Its repeatability is
+not evidence for unconstrained or off-axis predictions. Keep the negative
+runs and inspect domain truncation separately before any growth work.
 
 Registering a reference is not a solver pass. The single-crack reference uses
 Benvenuti et al.'s public mixed-mode X-VEM problem and preserves its boundary
 crack mouth as an inactive endpoint rather than inventing a second tip. The
-two-crack values are the exact unbounded-elastic reference tabulated by Liew et
-al. at `a/L=0.5`; a finite-domain approximation must demonstrate domain-size
+two-crack values use Denda's Table 3, isotropic column [27], at `a/L=0.5`.
+The inner tips (A) have factor 1.04796 and the outer tips (B) have 1.02795.
+Legacy results with reversed targets require a fresh comparison under the
+new reference identity. A finite-domain approximation must demonstrate domain-size
 convergence before comparison to that limit.
+
+For unequal lengths the reference is evaluated from closure moments, with
+a cross-check against elliptic integrals and a left/right reflection test.
+The [domain and reflection study](xdem_fracture_contract.md#unequal-cracks-a-four-tip-check-without-leftright-symmetry)
+does not replace the five-axis study or establish off-axis transfer.
 
 Official references:
 
@@ -226,6 +261,6 @@ Official references:
 - [PyTorch serialization semantics](https://docs.pytorch.org/docs/stable/notes/serialization.html)
 - [Benvenuti et al., mixed-mode X-VEM benchmarks](https://arxiv.org/abs/2111.04150)
 - [Westergaard center-crack displacement formulation and verification](https://doi.org/10.1007/s10704-019-00351-3)
-- [Liew et al., tabulated two-collinear-crack reference](https://doi.org/10.1002/nme.1786)
+- [Denda (1999), Fig. 2 and Table 3](https://msvlab.ntou.edu.tw/journal/22-6/EJ061199900677.pdf#page=11)
 - [Wang et al., XDEM graph-field architecture](https://www.nature.com/articles/s41467-026-76748-1)
 - [Official XDEM reference implementation](https://github.com/yizheng-wang/XDEM)

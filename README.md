@@ -2,70 +2,78 @@
 
 [AgentFEM Website](https://agentfem.com/) · [中文官网](https://agentfem.com/zh/)
 
-`agentfem-learning` is the optional official companion for reviewed
-scientific-learning integrations around AgentFEM. AgentFEM itself remains
-usable with any user-owned model and does not require this package. The
-companion provides batteries-included providers, reference implementations,
-examples, and benchmark evidence without moving PyTorch or method-specific
-architectures into the finite-element core.
+Train a model on finite-element results, check it on new cases and decide
+when to run the solver again. AgentFEM-Learning is the optional companion
+to [AgentFEM](https://github.com/haoming-luo/agentfem). You can use your
+own models with the core alone.
 
-This is the single official learning companion. Individual methods such as
-XDEM are subdomains, not separate top-level projects:
+## Try one decision
 
-```text
-AgentFEM core      scientific contracts, execution lifecycle, results
-AgentFEM-Learning maintained method providers, examples, benchmark evidence
-user packages      laboratory-owned or private models using the same contract
+With the [paired development build](#installation-during-development),
+run this from the source directory. No weights, GPU or training required.
+
+```sh
+python examples/structural_transfer/quickstart.py
 ```
 
-The first provider families now prove two distinct complete workflows:
+A 1 kN load stretches a tapered bar. The same program gives two answers:
 
-```text
-NeuralFieldSpec -> AgentFEM Step Provider -> PyTorch energy optimization
-                -> SimulationResult -> field artifact + verification evidence
+| Taper | Tip displacement | Source |
+| ---: | ---: | --- |
+| 0.24 | 44.91 μm | Interpolation, checked against force balance |
+| 0.65 | 38.52 μm | Outside the sampled range: analytical solution |
 
-NeuralOperatorSpec + ScientificFieldDataset -> official NeuralOperator FNO/TFNO/GINO
-                -> held-out field evidence + reloadable model artifact
+Look at `selection.accepted` and each query’s `source`. The second answer
+does not count as a successful prediction. [Read the model](examples/structural_transfer/quickstart.py)
+or try a [two-hole plate with finite-element references](examples/structural_transfer/README.md).
 
-LearnedConstitutiveSpec -> verified local bundle -> batched material update
-                -> state + energy + diagnostics + consistent tangent
+## Choose a workflow
+
+| I want to… | Start here |
+| --- | --- |
+| Check a private model without sharing weights | [Author and reviewer kit](examples/field_review_kit/README.md) · [Offline summary](docs/review_summary.md) |
+| Compare fields from different meshes or solvers | [Common probes](examples/independent_fields/README.md) |
+| Learn a field across loads or geometries | [FNO and GINO](docs/neural_operators.md) · [Sampling budget](examples/budgeted_fields/README.md) |
+| Test a material with memory | [DENIM laboratory](docs/material_memory_and_denim_lab.md) |
+| Check stresses at crack tips | [Experimental XDEM](docs/xdem_fracture_contract.md) |
+| Switch models or limit fallback solves | [Releases and reference calls](examples/model_releases/README.md) |
+| Use predictions only as solver initial guesses | [Checked starts](examples/checked_starts/README.md) · [New grids](examples/checked_starts/transfer.md) |
+
+## Installation during development
+
+For joint development, use matching AgentFEM and Learning checkouts in one
+isolated environment. See [trusted field inference](docs/deployment.md) for
+the additional core capability required for guarded deployment.
+
+For the bar and the [answer-only kit](examples/field_review_kit/README.md),
+use an environment with the matching AgentFEM core and NumPy. These examples
+need the new field APIs, not just a particular version number. They do not
+import this companion. Use the **source archive or checkout** for the examples;
+the wheel installs the runtime.
+
+<details>
+<summary>Install optional providers for training and simulation</summary>
+
+For a conda-forge FEniCSx environment, install PyTorch from conda-forge so it
+shares the environment's OpenMP runtime:
+
+```bash
+mamba install -n fenicsx-env -c conda-forge pytorch
+conda activate fenicsx-env
+python -m pip install -e ../agentfem
+python -m pip install -e '.[xdem,neuraloperator,constitutive]'
+python -m pip check
 ```
 
-The XDEM providers are experimental. The packaging regression is a normalized
-Williams Mode-III field. The first vector-elastic reference adds plane stress,
-plane strain, Mode I/II mixtures, arbitrary crack-tip translation and
-orientation, two-sided displacement output, and common ring-resolved SIF/J
-evidence on the same slit annulus. An experimental finite-domain XDEM-D
-provider additionally accepts rectangular domains, constant displacement and
-traction boundaries, spatial hard Dirichlet data, multiple separated straight
-cracks, and an inactive boundary crack mouth with explicit active-tip identity.
-Its area-conserving cut-domain quadrature records the side of every straight
-crack at every integration point and keeps training, validation, and refinement
-rules independently fingerprinted.
-The public mixed-mode X-VEM and two-tip Westergaard extended patch tests are
-accepted; they verify exact boundary enforcement, enrichment reproduction,
-two-sheet kinematics, and independent SIF/J extraction, not predictive crack
-interaction. These capabilities do not claim
-curved or intersecting cracks, crack growth, phase-field fracture, or external
-multi-crack validation.
+Run these commands from this repository root with the AgentFEM source tree in
+the sibling `../agentfem` directory. Select only the extras you need.
 
-## What the first reference proves
+Do not use `KMP_DUPLICATE_LIB_OK` to conceal duplicate OpenMP runtimes. On
+Apple Silicon the conda-forge build also exposes the PyTorch MPS device. The
+reference case defaults to reproducible CPU `float64`; use
+`--device mps --dtype float32` when faster exploratory training is preferred.
 
-- residual-only PINN vocabulary is not required for an energy method;
-- the physical energy, conditions, sampling, and Williams enrichment remain
-  visible in an AgentFEM `NeuralFieldSpec`;
-- the executable trainer is selected through AgentFEM's ordinary
-  `model.step(...)` provider mechanism;
-- loss history, predicted field, model state, software identity, and
-  independent analytical checks return in one `SimulationResult`;
-- the crack jump exists only on the declared branch cut—feature engineering is
-  not allowed to introduce autograd-invisible internal discontinuities.
-
-The accepted reference checks cover displacement, prescribed boundaries,
-strain energy, crack opening jump, independent integration consistency, and,
-for vector elasticity, (K_I), (K_{II}), (J), and extraction-domain
-variation. The field artifact preserves paired one-sided crack-face samples
-instead of averaging the discontinuity away.
+</details>
 
 ## Why a companion project
 
@@ -91,35 +99,35 @@ agentfem_learning
 See the [development roadmap](docs/roadmap.md) for the evidence required before
 new providers or maturity claims are added. The method-neutral fracture/XDEM
 boundary is specified in the
-[fracture-field contract](https://github.com/haoming-luo/agentfem-learning/blob/main/docs/xdem_fracture_contract.md).
+[fracture-field contract](docs/xdem_fracture_contract.md).
 
-## Installation during development
+Three provider families share the AgentFEM workflow:
 
-The current development line consumes the field-dataset and learning contracts
-from AgentFEM `0.3.7.dev0`. Until that core release is published, keep
-`agentfem` and `agentfem-learning` as sibling repositories and install both
-source trees into one isolated environment.
+```text
+NeuralFieldSpec -> AgentFEM Step Provider -> PyTorch energy optimization
+                -> SimulationResult -> field artifact + verification evidence
 
-For a conda-forge FEniCSx environment, install PyTorch from conda-forge so it
-shares the environment's OpenMP runtime:
+NeuralOperatorSpec + ScientificFieldDataset -> official NeuralOperator FNO/TFNO/GINO
+                -> held-out field evidence + reloadable model artifact
 
-```bash
-mamba install -n fenicsx-env -c conda-forge pytorch
-conda activate fenicsx-env
-python -m pip install -e ../agentfem
-python -m pip install -e '.[xdem,neuraloperator]' --no-deps
+LearnedConstitutiveSpec -> verified local bundle -> batched material update
+                -> state + energy + diagnostics + consistent tangent
 ```
 
-Run these commands from this repository root with the AgentFEM source tree in
-the sibling `../agentfem` directory. The temporary `--no-deps` prevents pip
-from searching PyPI for the not-yet-released core compatibility floor.
-
-Do not use `KMP_DUPLICATE_LIB_OK` to conceal duplicate OpenMP runtimes. On
-Apple Silicon the conda-forge build also exposes the PyTorch MPS device. The
-reference case defaults to reproducible CPU `float64`; use
-`--device mps --dtype float32` when faster exploratory training is preferred.
-
 ## Run the reference cases
+
+<details>
+<summary>Material selection, neural operators and fracture: commands and examples</summary>
+
+Select a material model offline, without weights or a training run:
+
+```bash
+python examples/history_selection.py
+```
+
+The [material comparison](examples/history_selection.py) fits an elastic
+modulus on one synthetic specimen and holds back another for confirmation.
+The tapered bar requires `select_field_model` and `predict_fields` in the core.
 
 ```bash
 python examples/mode_iii_tip/case.py --output outputs/mode_iii_tip
@@ -156,6 +164,8 @@ result = model.step(
 
 See [neural operators](docs/neural_operators.md) for the capability boundary,
 artifacts, reload API, and the distinct structured-grid and geometry-aware paths.
+For a limited simulation budget, [compare fixed and adaptive sampling](examples/budgeted_fields/README.md)
+on the same unseen plates, including a shape change the predictor can fail.
 See the [material-memory and DENIM laboratory](docs/material_memory_and_denim_lab.md)
 for the learned-constitutive workflow and its verification boundary.
 
@@ -189,12 +199,28 @@ than running a private test path:
 
 ```bash
 python acceptance_gate.py outputs/mode_iii_tip/result.json \
+  --core-wheel "$CORE_WHEEL" --extension-wheel "$COMPANION_WHEEL" \
+  --core-commit "$CORE_SHA" --companion-commit "$COMPANION_SHA" \
   --report outputs/extension-acceptance.json
 ```
 
-It proves that an installed extension was discovered through the public entry
-point, added its declared providers without modifying AgentFEM core, and returned an
-integrity-checked `SimulationResult`.
+Supply the exact local wheels used by pip and the full source commit IDs
+recorded at build time. The gate compares installer hashes and installed
+package contents against the wheels (excluding bytecode caches), checks extension
+discovery and provider registration, and verifies result integrity. Source
+IDs are build metadata, not a signed attestation. For local development only,
+`--allow-source-install` exercises the result contract without certifying a
+wheel installation. Without a matching wheel receipt, `core_modified` is
+unknown, not false. This post-run check alone cannot establish that core
+files remained unchanged throughout execution. For promotion use the core
+isolated-project gate with before/after installation digests.
+
+The [XDEM project](examples/xdem_project/agentfem.toml) declares the extension
+in its project file. With both wheels installed, run
+`agentfem check --project examples/xdem_project` followed by
+`agentfem run --project examples/xdem_project`. The main-core CI job also
+executes this project through AgentFEM's isolated extension gate. This
+checks a Mode III reference workflow, not arbitrary crack growth.
 
 The vector-elastic model is equally short:
 
@@ -291,6 +317,53 @@ The output directory contains:
 - `crack_geometry.json`: stable crack and crack-tip identity;
 - `integration_evidence.json`: training, held-out, and refined integration;
 - `model_state.pt`: PyTorch state dictionary and scientific specification.
+
+</details>
+
+## What the first reference proves
+
+<details>
+<summary>XDEM: what passed and what remains experimental</summary>
+
+The XDEM providers are experimental. The packaging regression is a normalized
+Williams Mode-III field. The first vector-elastic reference adds plane stress,
+plane strain, Mode I/II mixtures, arbitrary crack-tip translation and
+orientation, two-sided displacement output, and common ring-resolved SIF/J
+evidence on the same slit annulus. An experimental finite-domain XDEM-D
+provider additionally accepts rectangular domains, constant displacement and
+traction boundaries, spatial hard Dirichlet data, multiple separated straight
+cracks, and an inactive boundary crack mouth with explicit active-tip identity.
+Its area-conserving cut-domain quadrature records the side of every straight
+crack at every integration point and keeps training, validation, and refinement
+rules independently fingerprinted.
+The public mixed-mode X-VEM and two-tip Westergaard extended patch tests are
+accepted; they verify exact boundary enforcement, enrichment reproduction,
+two-sheet kinematics, and independent SIF/J extraction, not predictive crack
+interaction. A separate [traction-driven sensitivity study](docs/xdem_fracture_contract.md#separating-approximation-and-extraction-errors)
+checks four tips against a published collinear reference at fixed domain
+size, including the difference between inner and outer tips. The
+[unequal-length example](docs/xdem_fracture_contract.md#unequal-cracks-a-four-tip-check-without-leftright-symmetry)
+also checks what changes when the longer crack switches sides. It does not claim
+curved or intersecting cracks, crack growth, phase-field fracture, or external
+multi-crack validation.
+
+- residual-only PINN vocabulary is not required for an energy method;
+- the physical energy, conditions, sampling, and Williams enrichment remain
+  visible in an AgentFEM `NeuralFieldSpec`;
+- the executable trainer is selected through AgentFEM's ordinary
+  `model.step(...)` provider mechanism;
+- loss history, predicted field, model state, software identity, and
+  independent analytical checks return in one `SimulationResult`;
+- the crack jump exists only on the declared branch cut—feature engineering is
+  not allowed to introduce autograd-invisible internal discontinuities.
+
+The accepted reference checks cover displacement, prescribed boundaries,
+strain energy, crack opening jump, independent integration consistency, and,
+for vector elasticity, (K_I), (K_{II}), (J), and extraction-domain
+variation. The field artifact preserves paired one-sided crack-face samples
+instead of averaging the discontinuity away.
+
+</details>
 
 ## Architectural boundary
 

@@ -75,14 +75,15 @@ def _path(record: Mapping[str, Any], *keys: str) -> object:
 
 
 def _equal(name: str, observed: object, expected: object) -> AcceptanceCheck:
-    return AcceptanceCheck(name, observed == expected, observed, expected)
+    match = observed is expected if isinstance(expected, bool) else observed == expected
+    return AcceptanceCheck(name, match, observed, expected)
 
 
 def _close(name: str, observed: object, rule: Mapping[str, object]) -> AcceptanceCheck:
     reference = float(rule["reference"])
     absolute = float(rule.get("absolute_tolerance", 0.0))
     relative = float(rule.get("relative_tolerance", 0.0))
-    finite = isinstance(observed, (int, float)) and math.isfinite(float(observed))
+    finite = type(observed) in (int, float) and math.isfinite(observed)
     accepted = finite and math.isclose(
         float(observed), reference, rel_tol=relative, abs_tol=absolute
     )
@@ -102,10 +103,10 @@ def _bounded(
     name: str,
     observed: object,
     *,
-    lower: float | None = None,
+    lower: float | None = 0.0,
     upper: float | None = None,
 ) -> AcceptanceCheck:
-    finite = isinstance(observed, (int, float)) and math.isfinite(float(observed))
+    finite = type(observed) in (int, float) and math.isfinite(observed)
     accepted = finite
     if finite and lower is not None:
         accepted = accepted and float(observed) >= float(lower)
@@ -206,12 +207,28 @@ def evaluate_material_point(
         ),
         _close("final_peeq", record.get("final_peeq"), golden["final_peeq"]),
     ]
+    if histories_valid:
+        checks.extend(
+            (
+                _close(
+                    "history.maximum_absolute_stress_mpa",
+                    float(np.max(np.abs(stress)) / 1e6),
+                    golden["maximum_absolute_stress_mpa"],
+                ),
+                _close("history.final_peeq", float(peeq[-1]), golden["final_peeq"]),
+                _equal(
+                    "history.peeq_irreversible",
+                    bool(peeq[0] >= 0 and np.all(np.diff(peeq) >= -1e-12)),
+                    True,
+                ),
+            )
+        )
     residual = record.get("maximum_yield_residual_pa")
     upper = float(golden["maximum_yield_residual_pa"]["upper_bound"])
     checks.append(
         AcceptanceCheck(
             "maximum_yield_residual_pa",
-            isinstance(residual, (int, float))
+            type(residual) in (int, float)
             and math.isfinite(float(residual))
             and abs(float(residual)) <= upper,
             residual,
@@ -222,6 +239,15 @@ def evaluate_material_point(
         "denim_v1_material_point_software_golden",
         tuple(checks),
         contract["maturity"],
+    )
+
+
+def _only_status(counts, required):
+    return (
+        isinstance(counts, Mapping)
+        and all(type(n) is int and n >= 0 for n in counts.values())
+        and counts.get(required, 0) > 0
+        and sum(counts.values()) == counts[required]
     )
 
 
@@ -238,10 +264,7 @@ def evaluate_global_bar(
     counts = (
         diagnostics.get("applicability_counts", {}) if isinstance(diagnostics, Mapping) else {}
     )
-    try:
-        count_values = [int(value) for value in counts.values()]
-    except (AttributeError, TypeError, ValueError):
-        count_values = []
+
     required_domain = golden["required_applicability_status"]
     maximum_peeq = record.get("maximum_peeq")
     minimum_peeq = float(golden["minimum_maximum_peeq"])
@@ -275,7 +298,7 @@ def evaluate_global_bar(
         ),
         AcceptanceCheck(
             "maximum_peeq_is_plastic",
-            isinstance(maximum_peeq, (int, float))
+            type(maximum_peeq) in (int, float)
             and math.isfinite(float(maximum_peeq))
             and float(maximum_peeq) >= minimum_peeq,
             maximum_peeq,
@@ -283,10 +306,7 @@ def evaluate_global_bar(
         ),
         AcceptanceCheck(
             "applicability_status",
-            isinstance(counts, Mapping)
-            and bool(count_values)
-            and int(counts.get(required_domain, 0)) > 0
-            and sum(count_values) == int(counts.get(required_domain, 0)),
+            _only_status(counts, required_domain),
             dict(counts) if isinstance(counts, Mapping) else counts,
             {"only": required_domain, "minimum_count": 1},
         ),
@@ -394,38 +414,65 @@ def evaluate_structural_convergence(
     gate = contract["structural_convergence_gate"]
     runtime = record.get("runtime", {})
     axes = record.get("axes", {})
-    all_cases = []
-    case_identities: set[tuple[tuple[int, ...], int]] = set()
-    if isinstance(axes, Mapping):
-        for name in ("mesh", "increment"):
-            values = axes.get(name, ())
-            if isinstance(values, list):
-                for case in values:
-                    if not isinstance(case, Mapping):
-                        continue
-                    identity = (
-                        tuple(int(value) for value in case.get("cells_per_axis", ())),
-                        int(case.get("increments", -1)),
-                    )
-                    if identity not in case_identities:
-                        case_identities.add(identity)
-                        all_cases.append(case)
+    meshes = gate["mesh_levels"]
+    steps = gate["increment_levels"]
+    designs = {
+        "mesh": [(cells, steps[-1]) for cells in meshes],
+        "increment": [(meshes[-1], n) for n in steps],
+    }
     case_checks = []
-    for index, case in enumerate(all_cases):
-        usable_counts = case.get("applicability_counts", {})
-        only_in_domain = (
-            isinstance(usable_counts, Mapping)
-            and int(usable_counts.get("in_domain", 0)) > 0
-            and sum(int(value) for value in usable_counts.values())
-            == int(usable_counts.get("in_domain", 0))
-        )
-        case_checks.extend(
-            (
-                _equal(f"case.{index}.status", case.get("status"), "completed"),
-                _equal(f"case.{index}.converged", case.get("converged"), True),
-                _equal(f"case.{index}.in_domain", only_in_domain, True),
+    observed = {}
+    for axis, design in designs.items():
+        rows = axes.get(axis) if isinstance(axes, Mapping) else None
+        rows = rows if isinstance(rows, list) else []
+        case_checks.append(_equal(f"{axis}.count", len(rows), len(design)))
+        for index, (mesh, n) in enumerate(design):
+            row = rows[index] if index < len(rows) else None
+            row = row if isinstance(row, Mapping) else {}
+            key = f"{axis}.{index}"
+            observed[axis, index] = row
+            case_checks.extend(
+                (
+                    _equal(f"{key}.cells", row.get("cells_per_axis"), mesh),
+                    _equal(f"{key}.increments", row.get("increments"), n),
+                    _equal(f"{key}.accepted", row.get("accepted_increments"), n),
+                    _equal(f"{key}.status", row.get("status"), "completed"),
+                    _equal(f"{key}.converged", row.get("converged") is True, True),
+                    _equal(
+                        f"{key}.in_domain",
+                        _only_status(row.get("applicability_counts"), "in_domain"),
+                        True,
+                    ),
+                )
             )
-        )
+            for quantity in ("reaction_y", "maximum_peeq"):
+                value = row.get(quantity)
+                valid = (
+                    type(value) in (float, int)
+                    and math.isfinite(value)
+                    and (value > 0 if quantity == "maximum_peeq" else value != 0)
+                )
+                case_checks.append(_equal(f"{key}.{quantity}.valid", valid, True))
+
+        for quantity, field in (("reaction", "reaction_y"), ("peeq", "maximum_peeq")):
+            before, after = (
+                observed[axis, i].get(field) for i in (len(design) - 2, len(design) - 1)
+            )
+            if (
+                all(type(x) in (int, float) and math.isfinite(x) for x in (before, after))
+                and after
+            ):
+                delta = abs(after - before) / max(abs(after), np.finfo(float).eps)
+                metric = f"{axis}_{quantity}_last_two_relative_change"
+                case_checks.append(
+                    _close(
+                        f"{axis}.{quantity}.recomputed",
+                        _path(record, "convergence", metric),
+                        {"reference": delta, "absolute_tolerance": 1e-12},
+                    )
+                )
+    # Both axes reuse the same solve, not just two rows with matching IDs.
+    common = observed["mesh", len(meshes) - 1] == observed["increment", len(steps) - 1]
     checks = [
         _equal("record.schema", record.get("schema"), gate["schema"]),
         _equal(
@@ -438,7 +485,7 @@ def evaluate_structural_convergence(
             _path(record, "execution_policy", "unique_case_count"),
             5,
         ),
-        _equal("execution.observed_unique_case_count", len(all_cases), 5),
+        _equal("execution.shared_reference", common, True),
         *case_checks,
         _bounded(
             "mesh.reaction_last_two_relative_change",
@@ -528,6 +575,8 @@ __all__ = [
     "AcceptanceReport",
     "evaluate_global_bar",
     "evaluate_material_point",
+    "evaluate_nonproportional_path",
+    "evaluate_structural_convergence",
     "load_denim_v1_acceptance",
     "verify_published_evidence",
 ]

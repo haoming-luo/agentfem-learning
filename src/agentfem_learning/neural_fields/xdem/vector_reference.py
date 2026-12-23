@@ -189,6 +189,19 @@ class TorchVectorFractureField:
         del side
         return self._state(points)[1]
 
+    def interaction_state(self, points):
+        """Exclude only the exact rigid-motion gauge from domain integration."""
+        if not getattr(self.model, "has_hard_point_gauge", False) or getattr(
+            self.model, "has_hard_spatial_boundary", False
+        ):
+            return self.stress(points), self.displacement_gradient(points)
+        coords = torch.as_tensor(points, dtype=self.dtype, device=self.device)
+        coords = coords.clone().detach().requires_grad_(True)
+        gradient, stress, _ = _elastic_state(
+            self.model._raw_displacement(coords), coords, self.parameters, create_graph=False
+        )
+        return stress.detach().cpu().numpy(), gradient.detach().cpu().numpy()
+
     def stress(self, points, *, side: str | None = None):
         del side
         return self._state(points)[2]

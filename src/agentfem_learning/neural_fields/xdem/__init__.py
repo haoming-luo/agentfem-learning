@@ -6,10 +6,12 @@ the Step lifecycle, result evidence, and extension discovery.
 """
 
 from ... import __version__
+from .balance import traction_balance
 from .benchmarks import (
     PublishedSIFReference2D,
     center_crack_domain_problem,
     center_crack_exact_solution_problem,
+    collinear_pair_reference,
     griffith_center_crack_reference,
     two_collinear_cracks_domain_problem,
     two_collinear_cracks_reference,
@@ -57,6 +59,7 @@ from .finite_domain_solver import (
 )
 from .provider import XDEM_REFERENCE_PROVIDER, XDEMReferenceStep
 from .reference import ReferenceTrainingOptions, WilliamsModeIIINetwork
+from .replay import export_finite_domain_view, load_finite_domain_field
 from .specs import mode_iii_tip_spec
 from .tip_reports import (
     CrackOpeningSIFReport2D,
@@ -69,6 +72,7 @@ from .tip_reports import (
 from .vector_provider import XDEM_VECTOR_PROVIDER, XDEMVectorStep
 from .vector_reference import TorchVectorFractureField, WilliamsVectorNetwork
 from .vector_specs import mode_i_tip_spec, vector_tip_spec
+from .verification import review_finite_domain
 
 __all__ = [
     "XDEM_FINITE_DOMAIN_PROVIDER",
@@ -101,15 +105,19 @@ __all__ = [
     "__version__",
     "center_crack_domain_problem",
     "center_crack_exact_solution_problem",
+    "collinear_pair_reference",
     "convergence_case",
     "crack_opening_sif_reports",
     "displacement_bc",
+    "export_finite_domain_view",
     "finite_domain_spec",
     "griffith_center_crack_reference",
+    "load_finite_domain_field",
     "mode_i_tip_spec",
     "mode_iii_tip_spec",
     "point_displacement",
     "rectangular_domain",
+    "review_finite_domain",
     "run_convergence_slices",
     "run_finite_domain_convergence",
     "spatial_displacement_bc",
@@ -117,6 +125,7 @@ __all__ = [
     "straight_crack_cut_quadrature",
     "stress_intensity_reports",
     "tip_integration_plan",
+    "traction_balance",
     "traction_bc",
     "train_finite_domain",
     "two_collinear_cracks_domain_problem",

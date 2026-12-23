@@ -12,6 +12,7 @@ from agentfem_learning.neural_operators import (
     merge_operator_datasets,
     merge_parameter_path_acquisition,
     operator_ensemble_disagreement,
+    paired_field_differences,
     parameter_candidate_acquisition_plan,
 )
 from agentfem_learning.neural_operators.neuraloperator import (
@@ -50,6 +51,30 @@ def _dataset(values, *, prefix):
         parameters={"design": values},
         name=f"{prefix}_operator",
     )
+
+
+def test_correction_pairs_unordered_subset_and_guards_inputs(tmp_path):
+    from dataclasses import replace
+
+    coarse = _dataset([0.1, 0.3, 0.6], prefix="low")
+    fine = _dataset([0.6, 0.1], prefix="fine")
+    fine = replace(fine, fields={**fine.fields, "response": fine.fields["response"] + 3})
+    options = {"assumption": "same reference probes and loading"}
+    delta = paired_field_differences(coarse, fine, **options)
+    np.testing.assert_allclose(delta.fields["delta_response"], 3)
+    assert delta.output_names == ("delta_response",)
+    assert delta.case_metadata[0]["coarse_case"] == coarse.case_ids[2]
+    assert delta.metadata["coarse_fingerprint"] == coarse.fingerprint
+    assert datasets.ScientificFieldDataset.read(delta.write(tmp_path)).fingerprint == delta.fingerprint
+    for invalid in (
+        _dataset([0.1, 0.1], prefix="repeat"),
+        _dataset([0.5], prefix="unpaired"),
+        replace(fine, coordinates={"nodes": fine.coordinates["nodes"][:, ::-1]}),
+        replace(fine, fields={**fine.fields, "source": fine.fields["source"] + 1}),
+        replace(fine, metadata={"coordinate_unit": "mm"}),
+    ):
+        with pytest.raises(ValueError):
+            paired_field_differences(coarse, invalid, **options)
 
 
 def test_path_refinement_promotes_cases_without_validation_leakage():
@@ -281,6 +306,27 @@ def test_campaign_acquisition_becomes_operator_dataset_without_project_glue(tmp_
     lineage = result.training_dataset.metadata["dataset_lineage"]
     assert lineage["base_fingerprint"] == training.fingerprint
     assert lineage["addition_fingerprint"] == acquired.fingerprint
+    direct = adapter.acquire(campaign, training, plan)
+    assert direct.training_dataset.case_count == 4
+    assert direct.acquired_case_ids == result.acquired_case_ids
+    assert training.case_count == 2
+    forbidden = tmp_path / "forbidden"
+    with pytest.raises(ValueError, match="duplicates"):
+        adapter.acquire(campaign, direct.training_dataset, plan, output_directory=forbidden)
+    with pytest.raises(ValueError, match="reserved"):
+        adapter.acquire(campaign, training, plan, reserved_values=[0.3], output_directory=forbidden)
+    assert not forbidden.exists()
+    from dataclasses import replace
+
+    gated = replace(training, metadata={**training.metadata, "quality_gate": {"quality": "engineering"}})
+    with pytest.raises(ValueError, match="quality gate"):
+        adapter.acquire(campaign, gated, plan, quality="exploration", output_directory=forbidden)
+    assert not forbidden.exists()
+    if hasattr(campaign, "input_manifest"):
+        campaign.scientific_inputs["mesh_size"] = 0.1
+        with pytest.raises(ValueError, match="before acquisition"):
+            adapter.acquire(campaign, training, plan, output_directory=forbidden)
+        assert not forbidden.exists()
 
 
 def test_candidate_acquisition_balances_risk_and_distance():
