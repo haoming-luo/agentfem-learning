@@ -11,6 +11,8 @@ import torch
 from agentfem import learning, results, verification
 from agentfem.step_providers import StepOptionContract, StepProvider
 
+from agentfem_learning import __version__
+
 from .reference import ReferenceTrainingOptions, train_mode_iii_reference
 
 
@@ -59,7 +61,7 @@ class XDEMReferenceStep:
             selected_name,
             metadata={
                 "provider": "agentfem-learning.xdem",
-                "provider_version": "0.1.0a1",
+                "provider_version": __version__,
                 "method": "extended_deep_energy_reference",
                 "specification": self.spec.summary(),
                 "training": {

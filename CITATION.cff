@@ -5,7 +5,7 @@ type: software
 authors:
   - family-names: Luo
     given-names: Haoming
-version: 0.1.0a1
+version: 0.1.0
 license: Apache-2.0
 repository-code: "https://github.com/haoming-luo/agentfem-learning"
 references:

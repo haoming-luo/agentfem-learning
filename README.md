@@ -7,7 +7,31 @@ when to run the solver again. AgentFEM-Learning is the optional companion
 to [AgentFEM](https://github.com/haoming-luo/agentfem). You can use your
 own models with the core alone.
 
-## Try one decision
+## Start with a released core
+
+In an AgentFEM environment (Python 3.11 or 3.12), install the companion:
+
+```bash
+python -m pip install "agentfem==0.6.0" "agentfem-learning==0.1.0"
+python -m agentfem.cli extensions --json
+```
+
+The base install does not require PyTorch. Add `[xdem]`, `[neuraloperator]`
+or `[constitutive]` to the companion package name for the corresponding runtime.
+
+From the [source tree](https://github.com/haoming-luo/agentfem-learning/tree/v0.1.0),
+compare a fitted elastic law with a nominal one. Specimen A supplies the fit,
+B selects the law, and C tests the frozen choice. These are synthetic histories.
+
+```bash
+python examples/history_selection.py
+```
+
+The wheel installs the providers; examples ship in the source archive.
+The compatibility suite covers 0.5.2 and 0.6.0. Field selection, common probes,
+checked solver starts and review ledgers require the newer APIs on AgentFEM main.
+
+## Preview: route a prediction to a solver
 
 With the [paired development build](#installation-during-development),
 run this from the source directory. No weights, GPU or training required.
