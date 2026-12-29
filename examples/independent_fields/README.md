@@ -8,7 +8,7 @@ and AgentFEM/DOLFINx. Neither is a learned model.
 
 ## Exchange boundary
 
-Use the paired AgentFEM development wheel with
+Use AgentFEM 0.6.2 with
 `learning.FieldSignature.submit_samples` on both sides. The review
 needs only the core and NumPy. Use a separate author environment with
 SciPy and [scikit-fem 12.0.1](https://pypi.org/project/scikit-fem/12.0.1/)

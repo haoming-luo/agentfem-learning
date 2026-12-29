@@ -1,6 +1,6 @@
 # Geometry-disjoint structural regression
 
-Requires the development core exposing `learning.select_field_model`.
+Use AgentFEM 0.6.2 with `learning.select_field_model`.
 For an initial smoke test with no meshing or training, run
 `python quickstart.py`. It compares nearest and linear field interpolation
 for a tapered axial bar against the exact displacement profile. The tip
@@ -245,7 +245,7 @@ Refining the audit does not retroactively improve the original training set.
 
 ## Can a good global score hide a bad reference?
 
-Use the paired development core with the two optional point arrays on
+Use AgentFEM 0.6.2 with the two optional point arrays on
 `learning.sampled_field_errors`. The serial producer needs AgentFEM's
 finite-element stack and Gmsh. Give it a fresh output directory:
 
@@ -610,7 +610,7 @@ The research drivers `plate_workbench.py`, `plate_online.py` and
 `plate_online_audit.py` compare repeated fresh processes on **one**
 two-hole plate. They require a separate project-owned frozen protocol;
 they are not an automatic launch or a general-purpose speed claim.
-The development core needs `FieldSignature`, `route_fields` and
+The core needs `FieldSignature`, `route_fields` and
 `audit_field_decisions`. The timing worker uses a POSIX installation
 of both packages. The offline auditor uses only the core and NumPy.
 

@@ -48,7 +48,7 @@ def export(result, directory):
 
 def run(directory, *, fem=False, view=False):
     if not hasattr(learning, "field_run_summary"):
-        raise RuntimeError("feature_missing: field runs require the paired development core")
+        raise RuntimeError("feature_missing: field runs are unavailable; use AgentFEM 0.6.2")
     if fem:
         import agentfem
         import dolfinx

@@ -12,8 +12,8 @@ own models with the core alone.
 In an existing AgentFEM environment (Python 3.11 or 3.12), add the companion:
 
 ```bash
-python -m pip install "agentfem-learning==0.1.0"
-python -m agentfem.cli extensions --json
+python -m pip install "agentfem-learning==0.1.1"
+python -m agentfem_learning doctor
 ```
 
 The base install does not require PyTorch. Add `[xdem]`, `[neuraloperator]`
@@ -23,7 +23,7 @@ use [environment-ai.yml](environment-ai.yml): `conda env create -f environment-a
 It requests PyTorch separately from AgentFEM. Conda is not required for
 data-only work. A Python-only install does not supply the finite-element backend.
 
-From the [source tree](https://github.com/haoming-luo/agentfem-learning/tree/v0.1.0),
+From the [source tree](https://github.com/haoming-luo/agentfem-learning/tree/v0.1.1),
 compare a fitted elastic law with a nominal one. Specimen A supplies the fit,
 B selects the law, and C tests the frozen choice. These are synthetic histories.
 
@@ -32,14 +32,13 @@ python examples/history_selection.py
 ```
 
 The wheel installs the providers; examples ship in the source archive.
-This branch targets AgentFEM 0.6.2 and main, with a compatibility job for
-0.5.2. The [field workbench](docs/workbench.md) and the environment doctor below
-are development features, not commands in Learning 0.1.0.
+Use AgentFEM 0.6.2 for the [field workbench](docs/workbench.md). Earlier
+workflows still support 0.5.2, which lacks the field review APIs.
 
-## Preview: route a prediction to a solver
+## Route a prediction to a solver
 
-With the [paired development build](#installation-during-development),
-run this from the source directory. No weights, GPU or training required.
+With AgentFEM 0.6.2, run this from the source directory. No weights,
+GPU or training required.
 
 ```sh
 python examples/structural_transfer/quickstart.py
@@ -60,7 +59,7 @@ or try a [two-hole plate with finite-element references](examples/structural_tra
 
 | I want to… | Start here |
 | --- | --- |
-| Fit, buy more reference cases and review a model | [Field workbench](docs/workbench.md) · [Runnable study](examples/model_releases/active.py) |
+| Fit a model, select more simulations and review predictions | [Field workbench](docs/workbench.md) · [Runnable study](examples/model_releases/active.py) |
 | Check a private model without sharing weights | [Author and reviewer kit](examples/field_review_kit/README.md) · [Offline summary](docs/review_summary.md) |
 | Compare fields from different meshes or solvers | [Common probes](examples/independent_fields/README.md) |
 | Learn a field across loads or geometries | [FNO and GINO](docs/neural_operators.md) · [Sampling budget](examples/budgeted_fields/README.md) |
@@ -69,14 +68,15 @@ or try a [two-hole plate with finite-element references](examples/structural_tra
 | Switch models or limit fallback solves | [Releases and reference calls](examples/model_releases/README.md) |
 | Use predictions only as solver initial guesses | [Checked starts](examples/checked_starts/README.md) · [New grids](examples/checked_starts/transfer.md) |
 
-## Installation during development
+## Check your installation
 
-For the workbench, install this checkout with `python -m pip install .`
-in your AgentFEM 0.6.2 environment. Run `python -m agentfem_learning doctor`
+Run `python -m agentfem_learning doctor`
 for a metadata-only check. After installing optional providers, test their
 imports with `python -m agentfem_learning doctor --probe --require xdem neuraloperator constitutive`.
 Request only the providers you need. Run `agentfem doctor` separately to
 check the actual solver. Neither diagnostic certifies a trained model.
+
+## Installation during development
 
 For joint development, use matching AgentFEM and Learning checkouts in one
 isolated environment. See [trusted field inference](docs/deployment.md) for

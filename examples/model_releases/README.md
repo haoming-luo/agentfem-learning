@@ -8,7 +8,7 @@ review it.
 
 ## Train, review, then route
 
-From this folder, use the development Learning package with AgentFEM 0.6.2
+From this folder, use AgentFEM-Learning 0.1.1 with AgentFEM 0.6.2
 and DOLFINx. Each directory must be new. See the [API guide](../../docs/workbench.md).
 
 ```sh
@@ -50,7 +50,7 @@ comparison is never retroactively approved. Never reset the ledger to retry.
 
 ## Switch and roll back
 
-Use the two development wheels (core with `learning.ModelReleases`,
+Use the same pair of wheels (core with `learning.ModelReleases`,
 companion with `PODInterpolator`). From this folder choose a new directory:
 
 ```sh

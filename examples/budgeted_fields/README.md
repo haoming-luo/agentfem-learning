@@ -9,7 +9,7 @@ uses a fixed Gaussian kernel regressor, not a GINO benchmark.
 
 Run from a clean source copy. Both studies check for the campaign reader
 and regional scoring before starting any solves. If the check fails, use
-the matching development core; do not substitute a global-only error.
+AgentFEM 0.6.2; do not substitute a global-only error.
 Keep the original scripts **and both wheels** with each run. Script hashes
 and model identities can change even when release numbers do not. Replay
 an earlier study in its original environment rather than editing its pins.
