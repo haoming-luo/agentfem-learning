@@ -84,8 +84,14 @@ def test_active_rod_spends_only_approved_budget(tmp_path, invoke):
     assert summary["counts"] == {"direct": 3, "reference": 1, "deferred": 1, "failed": 0}
     assert summary["evaluation"]["test_groups"] == 200
     assert summary["cost"]["status"] == "incomplete"
-    cmd = ["-m", "agentfem_learning.review", "active/result.json", "--seal",
-           summary["seal"], "--run"]
+    cmd = [
+        "-m",
+        "agentfem_learning.review",
+        "active/result.json",
+        "--seal",
+        summary["seal"],
+        "--run",
+    ]
     preview = invoke(*cmd, summary["run_id"])
     assert preview.returncode == 3, preview.stderr
     assert "sha256:" not in preview.stdout
@@ -98,7 +104,14 @@ def test_active_rod_spends_only_approved_budget(tmp_path, invoke):
     assert len(metadata["acquisition"]["observed_ids"]) == 5
     assert summary["reference_calls"] == summary["call_limit"] == 1
     assert invoke(HERE / "active.py", "active").returncode != 0
-    args = [HERE / "deferred.py", "active", "--seal", summary["seal"], "--run", summary["run_id"]]
+    args = [
+        HERE / "deferred.py",
+        "active",
+        "--seal",
+        summary["seal"],
+        "--run",
+        summary["run_id"],
+    ]
     prepared = invoke(*args, "prepare")
     assert prepared.returncode == 0, prepared.stderr
     controller = json.loads(prepared.stdout)
@@ -134,8 +147,15 @@ def test_only_price_complete_pinned_cohorts(tmp_path, invoke):
     output = invoke(HERE / "active.py", "measured", "--measure")
     assert output.returncode == 0, output.stderr
     report = json.loads(output.stdout)
-    preview = invoke("-m", "agentfem_learning.review", "measured/result.json",
-                     "--seal", report["seal"], "--run", report["run_id"])
+    preview = invoke(
+        "-m",
+        "agentfem_learning.review",
+        "measured/result.json",
+        "--seal",
+        report["seal"],
+        "--run",
+        report["run_id"],
+    )
     assert preview.returncode == 0, preview.stderr
     assert json.loads(preview.stdout)["status"] == "complete"
     metadata = provenance.read_verified_manifest(
@@ -146,16 +166,59 @@ def test_only_price_complete_pinned_cohorts(tmp_path, invoke):
     assert report["cost"]["status"] in {"estimated", "no_saving"}
     assert report["reference_calls"] == 2
     online = 1 + metadata["online_with_checks_seconds"]
-    options = {"expected_run": report["run_id"], "preparation_seconds": 6 * online,
-               "online_seconds": online}
+    options = {
+        "expected_run": report["run_id"],
+        "preparation_seconds": 6 * online,
+        "online_seconds": online,
+    }
     price = assess_field_cost(run, **options, reference_seconds=dict.fromkeys(ids, online))
     assert price["break_even_cohorts"] == 2
-    price = assess_field_cost(run, **options, reference_seconds=dict.fromkeys(ids, online/10))
+    price = assess_field_cost(run, **options, reference_seconds=dict.fromkeys(ids, online / 10))
     assert price["break_even_cohorts"] is None
     with pytest.raises(ValueError, match="baseline"):
         assess_field_cost(run, **options, reference_seconds=dict.fromkeys(ids[1:], online))
     with pytest.raises(ValueError, match="finite"):
         assess_field_cost(run, **options, reference_seconds=dict.fromkeys(ids, float("nan")))
+
+
+@pytest.mark.skipif(
+    os.environ.get("AGENTFEM_TEST_FIELD_REFERENCE") != "1",
+    reason="requires installed FEM runtime",
+)
+def test_budgeted_multifidelity_and_timing_replay(tmp_path, invoke):
+    from agentfem import provenance
+
+    from agentfem_learning.workbench import audit_field_trials
+
+    output = invoke(HERE / "multifidelity.py", "paired")
+    assert output.returncode == 0, output.stderr
+    report = json.loads(output.stdout)
+    assert (report["fine"], report["coarse"], report["rounds"]) == (9, 41, 2)
+    root = tmp_path / "paired"
+    meta = provenance.read_verified_manifest(
+        root / "result.json", expected_seal=report["seal"]
+    )["metadata"]
+    assert meta["acquisition"]["remaining"] == 0
+    assert meta["audit"]["cohort"]["evaluation"]["test_groups"] == 200
+    runs, pins = [], []
+    for i, seal in enumerate(meta["trials"], 1):
+        run = provenance.read_verified_manifest(
+            root / f"repeat-{i}" / "result.json", expected_seal=seal
+        )["metadata"]["field_run"]
+        runs.append(run)
+        pins.append(run["run_id"])
+    options = {"expected_runs": pins, "preparation_seconds": 10.0}
+    timings = [(r, 100.0, dict.fromkeys(r["requests"], 40.0)) for r in runs]
+    audit = audit_field_trials(timings, **options)
+    assert audit["speedup"]["median"] == 2 and audit["break_even_cohorts"] == 1
+    assert audit["cohort"]["direct_checks"]["resolved"] == 3
+    timings[1] = (runs[1], 300.0, timings[1][2])
+    mixed = audit_field_trials(timings, **options)
+    assert mixed["status"] == "mixed" and mixed["break_even_cohorts"] is None
+    with pytest.raises(ValueError, match="distinct"):
+        audit_field_trials(timings, expected_runs=[pins[0]] * 3, preparation_seconds=1.0)
+    with pytest.raises(ValueError, match="changed|Unexpected"):
+        audit_field_trials(timings[::-1], **options)
 
 
 @pytest.mark.parametrize("fem", [False, True])

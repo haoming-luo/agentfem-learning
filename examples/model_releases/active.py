@@ -44,10 +44,10 @@ def reference(cases):
     return {"rise": np.concatenate([integrate(request([row]))["rise"] for row in cases])}
 
 
-def fit_pod(training):
+def fit_pod(training, *, field="rise", rank=2):
     a = training.parameters["a"]
     order = np.argsort(a)
-    model = PODInterpolator.fit(a[order], training.fields["rise"][order, 0], rank=2)
+    model = PODInterpolator.fit(a[order], training.fields[field][order, 0], rank=rank)
     spec = problem()
     return spec.bind(
         lambda q: {"rise": model(q["a"])},
@@ -153,6 +153,24 @@ def run(root, *, measure=False):
     fitted = first.refine(
         campaign, plan, expected_plan=plan.fingerprint, output_directory=root / "additional"
     )
+    confirmed = confirm(root, fitted)
+    if not confirmed["accepted"]:
+        return {"status": confirmed["status"], "activated": False}
+    channel = activate(root, confirmed)
+    return trial(
+        root,
+        fitted,
+        confirmed,
+        channel,
+        preparation_seconds=perf_counter() - start,
+        measure=measure,
+        acquisition=plan.summary(),
+        initial_fit_seconds=dict(first.fit_seconds),
+    )
+
+
+def confirm(root, fitted):
+    study = fitted.study
     review = {
         "validation": reference(study.cases(study.validation)),
         "load_calibration": reference,
@@ -166,16 +184,21 @@ def run(root, *, measure=False):
         raise RuntimeError(frozen["status"])
     confirmed = fitted.evaluate(**review, expected_plan=frozen["plan_id"], load_test=reference)
     (root / "evaluation.json").write_text(json.dumps(confirmed, allow_nan=False))
-    if not confirmed["accepted"]:
-        return {"status": confirmed["status"], "activated": False}
-    model = fitted.models[confirmed["selection"]["selected"]]
-    channel = learning.ModelReleases.create(
+    return confirmed
+
+
+def activate(root, confirmed):
+    return learning.ModelReleases.create(
         root / "project.sqlite", project="rod", policy_id="rod:02-42:monotone:one-call:v1"
     ).activate_fields(confirmed, expected_evaluation=confirmed["evaluation_id"])
+
+
+def trial(root, fitted, confirmed, channel, *, preparation_seconds, measure, **metadata):
+    prepared = perf_counter()
+    model = fitted.models[confirmed["selection"]["selected"]]
     spec = problem()
     high = spec.bind(rod_fem, signature=spec, revision="rod:Q1:128x16:v1")
     budget = learning.SolveBudget(2 if measure else 1)
-    prepared = perf_counter()
     queries = [{"a": np.array([a])} for a in (0.1173, 0.2063, 0.4073, 0.4713, 0.5713)]
     expected = [spec.request_id(q) for q in queries]
     answers = [
@@ -238,16 +261,15 @@ def run(root, *, measure=False):
     cost = assess_field_cost(
         record,
         expected_run=pin,
-        preparation_seconds=prepared - start,
+        preparation_seconds=preparation_seconds,
         online_seconds=elapsed,
         reference_seconds=baseline,
     )
     result.metadata.update(
-        acquisition=plan.summary(),
+        **metadata,
         training_id=fitted.training_id,
-        initial_fit_seconds=dict(first.fit_seconds),
         refit_seconds=dict(fitted.fit_seconds),
-        preparation_seconds=prepared - start,
+        preparation_seconds=preparation_seconds,
         online_with_checks_seconds=elapsed,
         baseline_seconds=baseline,
         cost=cost,

@@ -78,7 +78,7 @@ or extra runs are errors. Rejected fits remain listed but are never deployed.
 
 ## Independent field review
 
-Use the default unrefined CPU case, AgentFEM 0.6.2, Learning 0.1.1 and a trusted
+Use the default unrefined CPU case, AgentFEM 0.6.2, Learning 0.1.2 and a trusted
 seal for `training/result.json`. Do not supply a different run's seal.
 Only accepted training records with the new source contract can enter.
 

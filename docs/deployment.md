@@ -5,7 +5,7 @@ For a small model lifecycle rehearsal first try
 It uses a local project controller and a confirmed field review. An operator
 checkpoint that loads successfully is not itself permission to deploy it.
 
-Use AgentFEM 0.6.2 with `agentfem-learning[neuraloperator]==0.1.1`.
+Use AgentFEM 0.6.2 with `agentfem-learning[neuraloperator]==0.1.2`.
 The core must expose `agentfem.learning.predict_fields`.
 This is a local, CPU example; run from the
 companion repository with a fresh output directory.
