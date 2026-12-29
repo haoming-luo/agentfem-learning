@@ -13,12 +13,28 @@ on:
   pull_request:
 
 jobs:
+  base-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: No FEM backend or deep-learning runtime for data-only review
+        run: |
+          python -m pip install "agentfem==0.6.2" .
+          python -m pip check
+          python -I -m agentfem_learning doctor --probe
+          python -I -c "import importlib.util as u; assert not any(u.find_spec(k) for k in ('torch','dolfinx','ufl','neuralop'))"
+          python -I examples/history_selection.py
+          python -I examples/structural_transfer/quickstart.py
+
   scientific-learning-providers:
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.12"]
-        core: ["main", "v0.6.0", "v0.5.2"]
+        core: ["main", "v0.6.2", "v0.5.2"]
     runs-on: ubuntu-latest
     env:
       UCX_TLS: tcp,sm,self
@@ -44,8 +60,8 @@ jobs:
         run: |
           git clone --branch "${{ matrix.core }}" --depth 1 https://github.com/haoming-luo/agentfem.git ../agentfem
           python -c "import sys; assert sys.version.startswith('${{ matrix.python }}.')"
-          if [ "${{ matrix.core }}" = "v0.6.0" ]; then
-            python -m pip wheel --no-deps --wheel-dir /tmp/agentfem-core-dist "agentfem==0.6.0"
+          if [ "${{ matrix.core }}" = "v0.6.2" ]; then
+            python -m pip wheel --no-deps --wheel-dir /tmp/agentfem-core-dist "agentfem==0.6.2"
           else
             python -m build --wheel --outdir /tmp/agentfem-core-dist ../agentfem
           fi
@@ -56,6 +72,7 @@ jobs:
           python -m pip install --no-deps --force-reinstall /tmp/agentfem-core-dist/*.whl
           python -m pip install --no-deps --force-reinstall /tmp/agentfem-learning-dist/*.whl
           python -m pip check
+          python -m agentfem_learning doctor --probe --require xdem neuraloperator constitutive
 
       - name: Check source and package
         run: |
@@ -80,18 +97,18 @@ jobs:
           python examples/history_selection.py
 
       - name: Check the portable field kit when the paired core is available
-        if: matrix.core == 'main'
+        if: matrix.core != 'v0.5.2'
         run: |
-          available=$(python -c "from agentfem import learning; print(int(hasattr(learning, 'FieldSignature')))")
+          available=$(python -c "from agentfem import learning; print(int(hasattr(learning, 'evaluate_fields')))")
           if [ "$available" = 1 ]; then
             AGENTFEM_REQUIRE_FIELD_KIT=1 python -m pytest -q \
-              tests/test_field_review_kit.py tests/test_budgeted_fields.py tests/test_operator_labels.py
+              tests/test_field_review_kit.py tests/test_budgeted_fields.py tests/test_operator_labels.py tests/test_workbench.py
           else
-            echo "Base core lacks the field workbench; no field-kit acceptance."
+            echo "Missing required field workbench"; exit 1
           fi
 
       - name: Compare a second solver when sampled fields are available
-        if: matrix.core == 'main' && matrix.python == '3.11'
+        if: matrix.core != 'v0.5.2' && matrix.python == '3.11'
         run: |
           available=$(python -c "from agentfem import learning; print(int(hasattr(getattr(learning, 'FieldSignature', None), 'submit_samples')))")
           if [ "$available" = 1 ]; then
@@ -101,7 +118,7 @@ jobs:
             AGENTFEM_REQUIRE_SAMPLES=1 python -m pytest -q tests/test_independent_fields.py
             AGENTFEM_TEST_FIELD_REFERENCE=1 python -m pytest -q tests/test_release_drill.py
           else
-            echo "Base core lacks sampled-field exchange; no solver comparison."
+            echo "Missing required sampled-field exchange"; exit 1
           fi
 
       - name: Verify installed discovery and reference outside both repositories
@@ -122,7 +139,7 @@ jobs:
             --report /tmp/agentfem-extension-acceptance.json
 
       - name: Exercise an isolated XDEM project through core check, run and verify
-        if: matrix.core == 'main'
+        if: matrix.core != 'v0.5.2'
         run: |
           cd /tmp
           python "$GITHUB_WORKSPACE/../agentfem/extension_gate.py" \
@@ -144,7 +161,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Retain the exact pair tested against the published core
-        if: matrix.python == '3.11' && matrix.core == 'v0.6.0'
+        if: matrix.python == '3.11' && matrix.core == 'v0.6.2'
         uses: actions/upload-artifact@v7
         with:
           name: learning-distributions
@@ -153,7 +170,7 @@ jobs:
 
   publish:
     name: Publish verified Learning distributions
-    needs: scientific-learning-providers
+    needs: [base-install, scientific-learning-providers]
     if: github.repository == 'haoming-luo/agentfem-learning' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi

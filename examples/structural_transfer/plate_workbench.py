@@ -1,12 +1,20 @@
 """Reviewer-owned plate comparison. Model callables see no reference labels."""
 
+import argparse
 import json
 from pathlib import Path
 
 import numpy as np
-from agentfem import learning, provenance
+from agentfem import learning, provenance, results
+from plate_campaign import design
 from plate_challenge import reflect_average
-from plate_compare import grid_predictor, neural_predictor, partition, plate_regions
+from plate_compare import (
+    geometry_ids,
+    grid_predictor,
+    neural_predictor,
+    partition,
+    plate_regions,
+)
 from plate_correction import predictors
 from plate_screen import probe_positions
 
@@ -91,6 +99,7 @@ def review_candidates(root):
     spec = problem()
     models, train_ids, validation, sources, _ = predictors(root)
     _, training = partition(root, "training")
+    positions(named(training)[1])
     fitted = {
         "linear": models["coarse"],
         "cubic": grid_predictor(training, "cubic"),
@@ -148,3 +157,82 @@ def review_candidates(root):
         "objective_regions": ("left_inner", "right_inner", "outer"),
     }
     return criteria, diagnostics
+
+
+def compare(root, *, expected_plan=None):
+    """Commit all probe inputs before any model sees confirmation labels."""
+    criteria, diagnostics = review_candidates(root)
+    parts = {
+        "training": "training",
+        "validation": "validation",
+        "calibration": "calibration",
+        "test": "prospective",
+    }
+    requests = {}
+    for role, split in parts.items():
+        params = np.asarray(design(split))
+        xy = np.concatenate([probe_positions(*row) for row in params])
+        requests[role] = {
+            "radius": params[:, 0],
+            "spacing": params[:, 1],
+            "probes": xy.transpose(0, 2, 1),
+        }
+
+    def load(split):
+        def reference(ids):
+            groups, q, fields = named(partition(root, split)[1])
+            if tuple(ids) != tuple(groups):
+                raise ValueError("Unexpected reference groups.")
+            _, points = positions(q)
+            role = "test" if split == "prospective" else split
+            np.testing.assert_allclose(points, positions(requests[role])[1], rtol=0, atol=1e-12)
+            return groups, requests[role], fields
+
+        return reference
+
+    # Geometry construction and mesh writers may differ by a few ulps.
+    # Validate the physical match, then consistently use the declared chart.
+    ids, q, fields = criteria["validation"]
+    positions(q)
+    criteria["validation"] = ids, requests["validation"], fields
+    report = learning.evaluate_fields(
+        **criteria,
+        partition_inputs=requests,
+        calibration_ids=geometry_ids(design("calibration")),
+        test_ids=geometry_ids(design("prospective")),
+        coverage=0.9,
+        load_calibration=load("calibration"),
+        expected_plan=expected_plan,
+        load_test=load("prospective") if expected_plan is not None else None,
+    )
+    return report, diagnostics
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--plan", help="Frozen plan ID, required to open prospective data.")
+    args = parser.parse_args()
+    args.output.mkdir(exist_ok=False, parents=True)
+    report, diagnostics = compare(args.root, expected_plan=args.plan)
+    result = results.SimulationResult("plate-comparison")
+    result.metadata.update(field_evaluation=report, gino=diagnostics)
+    manifest = result.write_manifest(args.output / "result.json")
+    seal = provenance.verify_manifest(manifest)
+    if not seal.verified:
+        raise RuntimeError("Invalid result manifest.")
+    print(
+        json.dumps(
+            {
+                "status": report["status"],
+                "seal": seal.seal_id,
+                "plan": report.get("plan_id"),
+                "evaluation": report.get("evaluation_id"),
+                "selected": (report["selection"] or {}).get("selected"),
+                "gino": diagnostics,
+            }
+        )
+    )
+    if report["status"] not in {"frozen", "passed"}:
+        raise SystemExit(3)

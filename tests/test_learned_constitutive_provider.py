@@ -458,7 +458,42 @@ def test_provider_caches_one_loaded_model(tmp_path):
     assert provider.create(specification) is provider.create(specification)
 
 
-def test_provider_neutral_history_uses_named_state_and_exact_path(tmp_path):
+def test_synchronized_batch_matches_single_histories(tmp_path, monkeypatch):
+    from agentfem.constitutive import MaterialApplicabilityError
+
+    from agentfem_learning.learned_constitutive import run_small_strain_material_histories
+
+    material = _history_material(tmp_path)
+
+    def path(scale, end=1.0):
+        strain = np.array([0., scale, -scale])[:, None, None] * np.diag([1., -.5, -.5])
+        return material_strain_path([0., .5, end], strain, name="cycle")
+
+    paths = (path(.0001), path(.003))
+    singles = [run_small_strain_material_history(material, p) for p in paths]
+    original = material.update_batch
+    calls = []
+    def count(request):
+        calls.append(request.point_count)
+        return original(request)
+
+    monkeypatch.setattr(material, "update_batch", count)
+    batch = run_small_strain_material_histories(material, paths)
+    assert calls == [2, 2, 2]
+    for a, b in zip(batch, singles, strict=True):
+        assert a.accepted and a.applicability == b.applicability
+        for name in ("stress", "state", "stored_energy_density", "dissipation_density_increment"):
+            np.testing.assert_allclose(getattr(a, name), getattr(b, name), atol=1e-10)
+    with pytest.raises(ValueError, match="coordinate"):
+        run_small_strain_material_histories(material, (paths[0], path(.003, 2.)))
+    assert len(calls) == 3
+    with pytest.raises(MaterialApplicabilityError):
+        run_small_strain_material_histories(material, (paths[0], path(.032)))
+    again = run_small_strain_material_histories(material, paths)
+    np.testing.assert_array_equal(again[1].state, batch[1].state)
+
+
+def _history_material(tmp_path):
     specification = _spec(_bundle(tmp_path))
     register_architecture("denim.v1", load_denim_v1, replace=True)
     provider = TorchConstitutiveProvider()
@@ -472,7 +507,11 @@ def test_provider_neutral_history_uses_named_state_and_exact_path(tmp_path):
         ),
         replace=True,
     )
-    material = materials.learned(specification)
+    return materials.learned(specification)
+
+
+def test_provider_neutral_history_uses_named_state_and_exact_path(tmp_path):
+    material = _history_material(tmp_path)
     strain = np.zeros((3, 3, 3))
     strain[1, 0, 0] = 1.0e-4
     strain[1, 1, 1] = strain[1, 2, 2] = -0.5e-4

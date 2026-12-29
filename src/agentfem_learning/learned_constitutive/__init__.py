@@ -27,13 +27,29 @@ from .experimental import (
     uniaxial_stress_metrics,
     validate_sample_partitions,
 )
-from .history import LearnedMaterialHistory, run_small_strain_material_history
-from .provider import TORCH_CONSTITUTIVE_PROVIDER, TorchConstitutiveProvider
 from .registry import (
     ArchitectureRegistryError,
     register_architecture,
     registered_architectures,
 )
+
+
+def __getattr__(name):
+    # Data-only reviews must not initialize the core mechanics stack (UFL/MPI).
+    if name in {
+        "LearnedMaterialHistory",
+        "run_small_strain_material_histories",
+        "run_small_strain_material_history",
+    }:
+        from . import history
+
+        return getattr(history, name)
+    if name in {"TORCH_CONSTITUTIVE_PROVIDER", "TorchConstitutiveProvider"}:
+        from . import provider
+
+        return getattr(provider, name)
+    raise AttributeError(name)
+
 
 __all__ = [
     "MODEL_BUNDLE_SCHEMA",
@@ -54,6 +70,7 @@ __all__ = [
     "read_uniaxial_csv",
     "register_architecture",
     "registered_architectures",
+    "run_small_strain_material_histories",
     "run_small_strain_material_history",
     "simplify_uniaxial_history",
     "truncate_to_strain_domain",

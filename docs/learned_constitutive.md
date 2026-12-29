@@ -1,5 +1,15 @@
 # Learned constitutive provider
 
+For data-only comparisons see [history selection](../examples/history_selection.py).
+For a loaded rate-independent law and multiple independent strain-controlled
+paths on **one exact coordinate grid**, use
+`learned_constitutive.run_small_strain_material_histories(material, paths)`.
+It returns one `LearnedMaterialHistory` per path in order. At each knot the
+material receives a batch; paths need no padding or artificial time steps.
+An invalid state, out-of-domain response or requested cutback rejects the
+batch. Inspect warnings. Use the singular `run_small_strain_material_history`
+for mixed control and nonmatching timelines. Neither path trains the law.
+
 `agentfem-learning[constitutive]` is the maintained PyTorch runtime for
 AgentFEM's framework-neutral learned-material contract. It is optional and does
 not affect XDEM or neural-operator installations.

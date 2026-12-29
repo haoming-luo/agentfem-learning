@@ -19,6 +19,14 @@ case fingerprints, partitions, evidence and result custody.  The companion
 owns conversion to NeuralOperator tensors, geometry grouping, training and
 reloadable inference.  NeuralOperator owns the GINO architecture.
 
+For dense queries, pass `query_batch_size=256` to the restored GINO predictor
+or guarded operator's `predict`. By default all queries run together. A block
+limits decoder neighbourhood size, **not** total peak memory. Each repeats
+the encoder and latent solve; source geometry, global query checks, output
+order and result size stay unchanged. This is not training minibatching.
+The domain and fallback callbacks see only physical inputs. Test numerical
+agreement on your device before changing execution settings.
+
 Across partitions, [label definitions](neural_operators.md#what-does-a-label-mean)
 also fix where fields are sampled and how they are processed. For example,
 the heat demonstration predicts temperature **rise** relative to 300 K, not

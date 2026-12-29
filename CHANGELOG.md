@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Check installed providers on demand. Keep history comparison usable without
+  the mechanics runtime; test the 0.6.2 core alongside main and 0.5.2.
+- Connect campaign acquisition to frozen field reviews through the optional
+  [workbench](docs/workbench.md). Add a guarded cost comparison, local recovery
+  drill and an aggregate-only preview of a pinned field run.
+- Compute disagreement per case, including its numerical scale. Scores for
+  extremely small fields can change. Replay old decisions with their original wheels.
+- Bound GINO query blocks, compare explicitly declared seed sets, and run
+  synchronized isothermal strain histories with the batch material interface.
+
 ## 0.1.0
 
 First standalone release. AgentFEM 0.6.0 supports the provider workflows

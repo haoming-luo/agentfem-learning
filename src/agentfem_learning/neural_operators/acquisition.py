@@ -142,6 +142,8 @@ def campaign_acquisition_plan(
     samples = {}
     for case in pool.cases:
         values = space.validate(case.parameters)
+        if case.case_id in samples:
+            raise ValueError("Duplicate case ID in the acquisition pool.")
         if campaigns.case_id(pool.name, values) != case.case_id:
             raise ValueError("Campaign case ID does not match its parameters.")
         samples[case.case_id] = values

@@ -574,6 +574,36 @@ case deliberately replays a known failure. These numbers test routing on a
 manufactured check with an available exact solution, not error certification
 for arbitrary geometries. FEM fallbacks never count as successful GINO cases.
 
+### Freeze and confirm the two-hole plate comparison
+
+Use a fresh study directory. Generate only development data first:
+
+```bash
+python plate_campaign.py study training
+python plate_campaign.py study paired
+python plate_campaign.py study validation
+python plate_train.py study --seed 2026
+python plate_campaign.py study calibration
+python plate_workbench.py study frozen
+```
+
+Keep the printed `plan` ID independently. Only after the plan is frozen,
+generate the 40 prospective cases. Replace `PLAN` with that exact ID:
+
+```bash
+python plate_campaign.py study prospective
+python plate_workbench.py study confirmation --plan PLAN
+```
+
+The comparison uses displacement (m) and projected von Mises stress (Pa)
+at 192 registered probes per geometry. Global relative L² limits are 5%
+and 10%, respectively. Three local regions also constrain stress (5% L²,
+8% relative L∞). A failed GINO training gate excludes that candidate;
+the winner may be an interpolant. Inspect `confirmation/result.json` for
+individual failures and observed coverage of the joint calibration bound.
+These are separate checks. If confirmation fails, retain the record and
+use fresh confirmation geometries for a changed model.
+
 ### Compare actual routed work, not inference latency
 
 The research drivers `plate_workbench.py`, `plate_online.py` and

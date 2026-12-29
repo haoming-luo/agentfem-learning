@@ -9,15 +9,19 @@ own models with the core alone.
 
 ## Start with a released core
 
-In an AgentFEM environment (Python 3.11 or 3.12), install the companion:
+In an existing AgentFEM environment (Python 3.11 or 3.12), add the companion:
 
 ```bash
-python -m pip install "agentfem==0.6.0" "agentfem-learning==0.1.0"
+python -m pip install "agentfem-learning==0.1.0"
 python -m agentfem.cli extensions --json
 ```
 
 The base install does not require PyTorch. Add `[xdem]`, `[neuraloperator]`
 or `[constitutive]` to the companion package name for the corresponding runtime.
+For a **new** full environment with the released core and all three extras,
+use [environment-ai.yml](environment-ai.yml): `conda env create -f environment-ai.yml`.
+It requests PyTorch separately from AgentFEM. Conda is not required for
+data-only work. A Python-only install does not supply the finite-element backend.
 
 From the [source tree](https://github.com/haoming-luo/agentfem-learning/tree/v0.1.0),
 compare a fitted elastic law with a nominal one. Specimen A supplies the fit,
@@ -28,8 +32,9 @@ python examples/history_selection.py
 ```
 
 The wheel installs the providers; examples ship in the source archive.
-The compatibility suite covers 0.5.2 and 0.6.0. Field selection, common probes,
-checked solver starts and review ledgers require the newer APIs on AgentFEM main.
+This branch targets AgentFEM 0.6.2 and main, with a compatibility job for
+0.5.2. The [field workbench](docs/workbench.md) and the environment doctor below
+are development features, not commands in Learning 0.1.0.
 
 ## Preview: route a prediction to a solver
 
@@ -55,6 +60,7 @@ or try a [two-hole plate with finite-element references](examples/structural_tra
 
 | I want to… | Start here |
 | --- | --- |
+| Fit, buy more reference cases and review a model | [Field workbench](docs/workbench.md) · [Runnable study](examples/model_releases/active.py) |
 | Check a private model without sharing weights | [Author and reviewer kit](examples/field_review_kit/README.md) · [Offline summary](docs/review_summary.md) |
 | Compare fields from different meshes or solvers | [Common probes](examples/independent_fields/README.md) |
 | Learn a field across loads or geometries | [FNO and GINO](docs/neural_operators.md) · [Sampling budget](examples/budgeted_fields/README.md) |
@@ -64,6 +70,13 @@ or try a [two-hole plate with finite-element references](examples/structural_tra
 | Use predictions only as solver initial guesses | [Checked starts](examples/checked_starts/README.md) · [New grids](examples/checked_starts/transfer.md) |
 
 ## Installation during development
+
+For the workbench, install this checkout with `python -m pip install .`
+in your AgentFEM 0.6.2 environment. Run `python -m agentfem_learning doctor`
+for a metadata-only check. After installing optional providers, test their
+imports with `python -m agentfem_learning doctor --probe --require xdem neuraloperator constitutive`.
+Request only the providers you need. Run `agentfem doctor` separately to
+check the actual solver. Neither diagnostic certifies a trained model.
 
 For joint development, use matching AgentFEM and Learning checkouts in one
 isolated environment. See [trusted field inference](docs/deployment.md) for
@@ -233,7 +246,7 @@ recorded at build time. The gate compares installer hashes and installed
 package contents against the wheels (excluding bytecode caches), checks extension
 discovery and provider registration, and verifies result integrity. Source
 IDs are build metadata, not a signed attestation. For local development only,
-`--allow-source-install` exercises the result contract without certifying a
+`--runtime-only` (alias `--allow-source-install`) exercises the result contract without certifying a
 wheel installation. Without a matching wheel receipt, `core_modified` is
 unknown, not false. This post-run check alone cannot establish that core
 files remained unchanged throughout execution. For promotion use the core

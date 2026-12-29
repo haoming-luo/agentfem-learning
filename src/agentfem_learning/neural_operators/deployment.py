@@ -35,19 +35,31 @@ class DeployedOperator:
             batching=batching,
         )
 
-    def predict(self, fields, *, output_shapes, check=None, fallback_check=None, **inputs):
+    def predict(
+        self, fields, *, output_shapes, check=None, fallback_check=None,
+        query_batch_size=None, **inputs,
+    ):
         """Evaluate or fall back for the whole batch, preserving source identity."""
         if set(output_shapes) != set(self._predictor.output_names):
             raise ValueError("Expected outputs differ from the trained operator.")
+        # Execution settings belong to the predictor, never to the domain or FEM callback.
+        options = {}
+        if query_batch_size is not None:
+            if (
+                type(query_batch_size) is not int or query_batch_size < 1
+                or "geometry_configuration" not in self._predictor.record
+            ):
+                raise ValueError("query_batch_size requires GINO and a positive integer.")
+            options["query_batch_size"] = query_batch_size
         return learning.predict_fields(
             {"fields": fields, **inputs},
-            predict=lambda request: self._predictor.predict(**request),
+            predict=lambda request: self._predictor.predict(**request, **options),
             domain=self.domain,
             fallback=self.fallback,
             output_shapes=output_shapes,
             check=check,
             **({"fallback_check": fallback_check} if fallback_check is not None else {}),
-            diagnostics={"training_seal": self.seal_id},
+            diagnostics={"training_seal": self.seal_id, **options},
         )
 
 

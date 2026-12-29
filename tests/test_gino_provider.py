@@ -539,13 +539,45 @@ def test_gino_trains_across_registered_geometries_and_reloads(tmp_path, monkeypa
     )
     assert predicted["temperature_rise"].shape == (2, 1, 16)
     assert np.isfinite(predicted["temperature_rise"]).all()
+    for size in (1, 7, 16, 64):
+        tiled = predictor.predict(
+            {"source": validation.fields["source"]},
+            input_geometry=validation.coordinates["nodes"],
+            output_queries=validation.coordinates["queries"],
+            query_batch_size=size,
+        )
+        np.testing.assert_allclose(
+            tiled["temperature_rise"], predicted["temperature_rise"], rtol=1e-5, atol=1e-6
+        )
+    for size in (True, 0, 0.5):
+        with pytest.raises(ValueError, match="query_batch_size"):
+            predictor.predict({}, input_geometry=None, query_batch_size=size)
+    with pytest.raises(ValueError, match="Distinct queries collapse"):
+        predictor.predict(
+            {"source": validation.fields["source"]},
+            input_geometry=validation.coordinates["nodes"],
+            output_queries=collapsed,
+            query_batch_size=15,
+        )
 
     if hasattr(learning, "FieldSignature"):
         from agentfem_learning.neural_operators import load_operator
 
         operator = load_operator(
-            output / "result.json", domain=lambda q: q["input_geometry"].shape == (2, 16, 2),
+            output / "result.json", domain=lambda q: (
+                "query_batch_size" not in q and q["input_geometry"].shape == (2, 16, 2)
+            ),
             expected_seal=manifest["provenance_seal"]["seal_id"],
+        )
+        tiled = operator.predict(
+            {"source": validation.fields["source"]},
+            input_geometry=validation.coordinates["nodes"],
+            output_queries=validation.coordinates["queries"],
+            output_shapes={"temperature_rise": (2, 1, 16)},
+            query_batch_size=7,
+        )
+        np.testing.assert_allclose(
+            tiled.outputs["temperature_rise"], predicted["temperature_rise"], rtol=1e-5, atol=1e-6
         )
         coordinates = tuple(
             learning.FieldEncoding(

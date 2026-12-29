@@ -56,9 +56,11 @@ def operator_ensemble_disagreement(
     output_risk: dict[str, tuple[float, ...]] = {}
     case_count: int | None = None
     for name in names:
+        if any(np.iscomplexobj(member[name]) for member in selected):
+            raise ValueError("Disagreement requires real-valued predictions.")
         arrays = [np.asarray(member[name], dtype=float) for member in selected]
         shape = arrays[0].shape
-        if not shape or shape[0] < 1:
+        if not shape or not arrays[0].size:
             raise ValueError(f"Operator output {name!r} must start with a case axis.")
         if any(array.shape != shape for array in arrays[1:]):
             raise ValueError(f"Operator output {name!r} shapes must match across members.")
@@ -69,14 +71,17 @@ def operator_ensemble_disagreement(
         elif shape[0] != case_count:
             raise ValueError("Every ensemble output must use the same case count.")
 
-        stacked = np.stack(arrays, axis=0)
+        # A case's score must not depend on its neighbours or chunk size.
+        # Rescale before squaring so finite very small/large fields stay usable.
+        stacked = np.stack(arrays, axis=0).reshape(len(selected), shape[0], -1)
+        scale = np.max(np.abs(stacked), axis=(0, 2), keepdims=True)
+        stacked /= np.where(scale == 0, 1.0, scale)
         mean = np.mean(stacked, axis=0)
         centered = (stacked - mean[None, ...]).reshape(len(selected), shape[0], -1)
         numerator = np.sqrt(np.mean(np.sum(centered * centered, axis=2), axis=0))
         mean_flat = mean.reshape(shape[0], -1)
         denominator = np.linalg.norm(mean_flat, axis=1)
-        global_scale = max(float(np.linalg.norm(mean_flat)), 1.0)
-        floor = np.finfo(float).eps * global_scale
+        floor = np.finfo(float).eps
         output_risk[name] = tuple(
             float(value) for value in numerator / np.maximum(denominator, floor)
         )
