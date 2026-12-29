@@ -9,20 +9,9 @@ from pathlib import Path
 
 import numpy as np
 from agentfem import learning, provenance, results
+from rod import problem
 
 from agentfem_learning.reduced import PODInterpolator
-
-
-def problem():
-    return learning.FieldSignature(
-        layout="rod-length-1m:65-increasing-x:flux-100:linear-k-v1",
-        inputs=(learning.FieldEncoding("a", "input", "1", shape=()),),
-        outputs=(
-            learning.FieldEncoding(
-                "rise", "output", "K", shape=(65,), representation="point_samples"
-            ),
-        ),
-    )
 
 
 def inputs(ids):

@@ -7,7 +7,8 @@ core `model.step(target=spec, executor=...)` boundary.
 ## Evidence gates
 
 1. Packaging: run installed-wheel checks on the released core and main.
-   Require the paired development core for [guarded inference](deployment.md).
+   Run the [workbench](workbench.md) on 0.6.2 and main. Keep the legacy
+   0.5.2 path separate: a skipped capability is not evidence of support.
 2. Operators: use the heat campaign as a regression, not a performance claim.
    The [structural comparison](../examples/structural_transfer/README.md)
    now freezes POD, MLP, registered FNO and eligible GINO comparisons before

@@ -5,7 +5,7 @@ workflow](../examples/field_review_kit) on your own machine. The partner
 wants to know whether the **test** passed, not where you store a dataset
 or which specimens the lab measured.
 
-Use the paired development builds that provide
+Use AgentFEM 0.6.2 or a compatible build providing
 `provenance.read_verified_manifest` and `learning.field_review_summary`.
 Nothing is uploaded. The command prints one JSON line and makes no project
 files. Torch, DOLFINx and MPI are not needed. SciPy is optional unless
@@ -65,6 +65,20 @@ summary = learning.field_review_summary(
   that the field error was 60%. `outside_limits` counts hard failures.
   `outside_bound` counts misses of the statistical bound. These can
   overlap; do not add them. The latter determines observed coverage.
+
+For a pinned **operating cohort**, supply `--run` instead of
+`--evaluation`. Use the independent run ID and result seal from the
+[active study](../examples/model_releases/README.md):
+
+```sh
+python -m agentfem_learning.review pilot/result.json --seal "$SEAL" --run "$RUN"
+```
+
+The field-run preview checks the historical release and request ledger.
+It returns 0 for a complete cohort with all direct checks resolved and
+no misses, 3 for `needs_review`, or 2 for invalid evidence. A complete
+all-reference cohort still has zero direct predictions. This does not
+recompute fields or authorize additional work.
 
 Share only a manually approved summary. Its fixed fields exclude names,
 IDs, file paths, free text, arrays, per-group scores and digests. This is

@@ -370,7 +370,17 @@ class GINOPredictor:
         input_geometry: np.ndarray,
         output_queries: np.ndarray | None = None,
         parameters: Mapping[str, np.ndarray] | None = None,
+        query_batch_size: int | None = None,
     ) -> dict[str, np.ndarray]:
+        """Bound decoder graph size, not returned array size; never split source geometry.
+
+        Each block repeats encoding and the latent solve. All query validation,
+        chart registration and normalization still use the original full cloud.
+        """
+        if query_batch_size is not None and (
+            type(query_batch_size) is not int or query_batch_size <= 0
+        ):
+            raise ValueError("query_batch_size must be a positive integer.")
         supplied = set(fields)
         expected = set(self.input_names)
         if supplied != expected:
@@ -431,15 +441,32 @@ class GINOPredictor:
         x = np.concatenate([array.transpose(0, 2, 1) for array in arrays], axis=-1)
         parameter_names = tuple(self.record.get("parameter_names", ()))
         x = _append_parameters(x, parameters, parameter_names)
-        predictions = _predict_arrays(
-            self.model,
-            self.input_statistics.normalize(x),
-            normalized_input,
-            normalized_output,
-            latent_shape=tuple(self.record["geometry_configuration"]["latent_shape"]),
-            device=self.device,
-            dtype_name=dtype_name,
-        )
+        features = self.input_statistics.normalize(x)
+        count = normalized_output.shape[1]
+        if not count:
+            raise ValueError("GINO requires at least one output query.")
+        stride = query_batch_size or count
+        for start in range(0, count, stride):
+            block = slice(start, min(start + stride, count))
+            values = _predict_arrays(
+                self.model,
+                features,
+                normalized_input,
+                normalized_output[:, block],
+                latent_shape=tuple(geometry["latent_shape"]),
+                device=self.device,
+                dtype_name=dtype_name,
+            )
+            if values.shape[:2] != (case_count, block.stop - start) or values.ndim != 3:
+                raise ValueError("GINO returned an unexpected query block shape.")
+            if stride >= count:
+                predictions = values
+                break
+            if start == 0:
+                predictions = np.empty((case_count, count, values.shape[-1]), dtype=values.dtype)
+            if values.shape != predictions[:, block].shape:
+                raise ValueError("GINO returned an unexpected query block shape.")
+            predictions[:, block] = values
         physical = predictions * self.output_statistics.scale + offsets
         if not np.isfinite(physical).all():
             raise ValueError("Non-finite operator prediction.")

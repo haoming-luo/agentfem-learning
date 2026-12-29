@@ -32,6 +32,7 @@ def test_extension_acceptance_consumes_common_result_contract(
         require_installed_wheels=False,
     )
     assert report["status"] == "passed"
+    assert report["acceptance_scope"] == "runtime"
     assert report["core_modified"] is None
     assert report["simulation_result"] == "passed"
     assert report["artifact_integrity"] is True
@@ -67,6 +68,7 @@ def test_extension_acceptance_consumes_common_result_contract(
         companion_commit="b" * 40,
     )
     assert installed["status"] == "passed"
+    assert installed["acceptance_scope"] == "release"
     assert installed["core_modified"] is False
     assert installed["core_commit"] == "a" * 40
     assert installed["companion_commit"] == "b" * 40

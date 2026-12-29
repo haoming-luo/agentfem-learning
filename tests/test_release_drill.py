@@ -73,6 +73,91 @@ def test_archive_replay_requires_only_result_and_external_pins(tmp_path, invoke)
     assert invoke(str(HERE / "run.py"), "live").returncode != 0
 
 
+@pytest.mark.skipif(
+    os.environ.get("AGENTFEM_TEST_FIELD_REFERENCE") != "1",
+    reason="requires installed FEM runtime",
+)
+def test_active_rod_spends_only_approved_budget(tmp_path, invoke):
+    output = invoke(HERE / "active.py", "active")
+    assert output.returncode == 0, output.stderr
+    summary = json.loads(output.stdout)
+    assert summary["counts"] == {"direct": 3, "reference": 1, "deferred": 1, "failed": 0}
+    assert summary["evaluation"]["test_groups"] == 200
+    assert summary["cost"]["status"] == "incomplete"
+    cmd = ["-m", "agentfem_learning.review", "active/result.json", "--seal",
+           summary["seal"], "--run"]
+    preview = invoke(*cmd, summary["run_id"])
+    assert preview.returncode == 3, preview.stderr
+    assert "sha256:" not in preview.stdout
+    assert json.loads(preview.stdout)["status"] == "needs_review"
+    assert invoke(*cmd, summary["model_id"]).returncode == 2
+    assert summary["direct_checks"]["resolved"] == 3
+    assert summary["direct_checks"]["misses"] == 0
+    metadata = json.loads((tmp_path / "active/result.json").read_text())["metadata"]
+    assert metadata["acquisition"]["spent"] == 4
+    assert len(metadata["acquisition"]["observed_ids"]) == 5
+    assert summary["reference_calls"] == summary["call_limit"] == 1
+    assert invoke(HERE / "active.py", "active").returncode != 0
+    args = [HERE / "deferred.py", "active", "--seal", summary["seal"], "--run", summary["run_id"]]
+    prepared = invoke(*args, "prepare")
+    assert prepared.returncode == 0, prepared.stderr
+    controller = json.loads(prepared.stdout)
+    assert controller["remaining"] == 1
+    args += ["--ledger", controller["ledger"]]
+    assert invoke(*args, "recover").returncode != 0
+    assert not (tmp_path / "active/local-worker").exists()
+    launched = invoke(*args, "approve")
+    assert launched.returncode == 0, launched.stderr
+    receipt = json.loads(launched.stdout)
+    assert receipt["remaining"] == 0
+    assert json.loads(invoke(*args, "approve").stdout) == receipt
+    checked = invoke(*args, "recover")
+    assert checked.returncode == 0, checked.stderr
+    recovered = json.loads(checked.stdout)
+    assert recovered["run_id"] == receipt["run_id"] and recovered["accepted"]
+    (tmp_path / "active/local-worker").rename(tmp_path / "disconnected")
+    assert json.loads(invoke(*args, "inspect").stdout) == recovered
+    with (tmp_path / "active/reference/rod.py").open("a") as stream:
+        stream.write("\n# modified project\n")
+    assert invoke(*args, "inspect").returncode != 0
+
+
+@pytest.mark.skipif(
+    os.environ.get("AGENTFEM_TEST_FIELD_REFERENCE") != "1",
+    reason="requires installed FEM runtime",
+)
+def test_only_price_complete_pinned_cohorts(tmp_path, invoke):
+    from agentfem import provenance
+
+    from agentfem_learning.workbench import assess_field_cost
+
+    output = invoke(HERE / "active.py", "measured", "--measure")
+    assert output.returncode == 0, output.stderr
+    report = json.loads(output.stdout)
+    preview = invoke("-m", "agentfem_learning.review", "measured/result.json",
+                     "--seal", report["seal"], "--run", report["run_id"])
+    assert preview.returncode == 0, preview.stderr
+    assert json.loads(preview.stdout)["status"] == "complete"
+    metadata = provenance.read_verified_manifest(
+        tmp_path / "measured/result.json", expected_seal=report["seal"]
+    )["metadata"]
+    run = metadata["field_run"]
+    ids = run["requests"]
+    assert report["cost"]["status"] in {"estimated", "no_saving"}
+    assert report["reference_calls"] == 2
+    online = 1 + metadata["online_with_checks_seconds"]
+    options = {"expected_run": report["run_id"], "preparation_seconds": 6 * online,
+               "online_seconds": online}
+    price = assess_field_cost(run, **options, reference_seconds=dict.fromkeys(ids, online))
+    assert price["break_even_cohorts"] == 2
+    price = assess_field_cost(run, **options, reference_seconds=dict.fromkeys(ids, online/10))
+    assert price["break_even_cohorts"] is None
+    with pytest.raises(ValueError, match="baseline"):
+        assess_field_cost(run, **options, reference_seconds=dict.fromkeys(ids[1:], online))
+    with pytest.raises(ValueError, match="finite"):
+        assess_field_cost(run, **options, reference_seconds=dict.fromkeys(ids, float("nan")))
+
+
 @pytest.mark.parametrize("fem", [False, True])
 def test_operating_counts_and_fields_are_separate_from_test_counts(tmp_path, invoke, fem):
     import numpy as np

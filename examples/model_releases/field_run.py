@@ -6,38 +6,12 @@
 
 import argparse
 import json
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from agentfem import learning, provenance, results
-from run import check, inputs, problem, review
-
-
-@dataclass(frozen=True)
-class Graded:
-    conductivity: object
-
-
-def rod_fem(q):
-    """2D insulated strip; x-only conduction. Extract 65 centreline probes."""
-    import ufl
-    from agentfem import fields, mesh, models, studies
-    from mpi4py import MPI
-
-    a = float(q["a"][0])
-    domain = mesh.rectangle(
-        (0.0, 0.0), (1.0, 0.125), (128, 16), cell_type="quadrilateral", comm=MPI.COMM_SELF
-    )
-    model = models.create(study=studies.steady_heat_transfer(dimension=2), mesh=domain)
-    rise = model.field(fields.temperature(domain, value=0.0, degree=1))
-    x = ufl.SpatialCoordinate(domain)[0]
-    model.material(Graded(conductivity=10 * (1 + a * x)))
-    model.prescribed_temperature(rise, 0.0, on=mesh.face(domain, axis="x", value=0.0))
-    model.heat_flux(100.0, on=mesh.face(domain, axis="x", value=1.0))
-    model.step(target=rise).solve_result()
-    probes = np.column_stack([np.linspace(0, 1, 65), np.full(65, 0.0625)])
-    return {"rise": results.sample_points(rise.value, probes).reshape(1, 65)}
+from rod import problem, rod_fem
+from run import check, inputs, review
 
 
 def integrate(q):

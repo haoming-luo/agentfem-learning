@@ -13,6 +13,8 @@ because their algorithms differ.
 | crack geometry, tip identity, SIF/J evidence, result trust | AgentFEM core |
 | PyTorch module, optimizer, XDEM enrichment, device selection | `agentfem_learning.neural_fields.xdem` |
 | Study, Model, Step selection, extension identity | AgentFEM core |
+| training recipes, acquisition ranking, measured cost comparisons | [Learning workbench](workbench.md) |
+| confirmation, policy head, reference budget and delayed jobs | AgentFEM core |
 | field samples, optimization history, scientific claims | SimulationResult |
 
 The XDEM subdomain registers a `StepProvider`; it does not register a matrix/form

@@ -46,6 +46,8 @@ def choose(pool, **options):
 
 
 def test_cost_coverage_spread_and_replay(pool):
+    with pytest.raises(ValueError, match="(?i)duplicate"):
+        choose(replace(pool, cases=(*pool.cases, pool.cases[0])))
     a, b, c, d, _e, f = [case.case_id for case in pool.cases]
     # Log 10 MPa and 5 mm are equally far from the seed (0, 1).
     options = {

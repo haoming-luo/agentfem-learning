@@ -6,7 +6,49 @@ the archived result, two trusted pins, the paired AgentFEM core and NumPy.
 No weights, network, live journal, companion or FEM backend are needed to
 review it.
 
-## Run
+## Train, review, then route
+
+From this folder, use the development Learning package with AgentFEM 0.6.2
+and DOLFINx. Each directory must be new. See the [API guide](../../docs/workbench.md).
+
+```sh
+python active.py pilot
+python compare_sampling.py
+python active.py timing --measure
+```
+
+`active.py` fits POD and kernel regression to five Q1 solves, plans and
+explicitly buys four more, then checks against independent heat-flux
+quadrature at 65 probes. Validation, calibration and confirmation use 4,
+199 and 200 separate gradients. These are public synthetic examples, not
+independent industrial validation. The timing mode additionally authorizes
+two online references instead of one, plus five checked baseline solves.
+The clock excludes process startup and final disk export. Compare repeated
+processes before making performance claims. `compare_sampling.py` is a
+separate diagnostic: three initial designs, nine training solves per arm,
+two fitters, validation only. The coverage and disagreement arms share
+their initial five solutions.
+
+The pilot leaves a query deferred. Keep the printed `seal` and `run_id`
+separately as `SEAL` and `RUN`. This optional drill explicitly approves
+**one more** solve in a separate controller. The target is another local
+process, not an SSH host. Only the FEM project and parameter are staged.
+
+```sh
+python deferred.py pilot prepare --seal "$SEAL" --run "$RUN"
+# Retain the printed controller ID as LEDGER. Only the next line authorizes a solve.
+python deferred.py pilot approve --seal "$SEAL" --run "$RUN" --ledger "$LEDGER"
+python deferred.py pilot recover --seal "$SEAL" --run "$RUN" --ledger "$LEDGER"
+python deferred.py pilot inspect --seal "$SEAL" --run "$RUN" --ledger "$LEDGER"
+```
+
+Approval returns a receipt, not scientific acceptance. Recovery reconnects
+without paying twice. Inspection needs only the local publication and
+unchanged project and ledgers. A modified project, stale release or wrong
+request is a refusal. The historical pilot remains incomplete; its cost
+comparison is never retroactively approved. Never reset the ledger to retry.
+
+## Switch and roll back
 
 Use the two development wheels (core with `learning.ModelReleases`,
 companion with `PODInterpolator`). From this folder choose a new directory:

@@ -70,6 +70,11 @@ removes encoder neighborhood changes in the normalized square at the cost
 of dense connectivity; use only on this small example. Neither comparison
 changes the deployment gate. Do not treat repeated runs as fresh holdouts.
 
+For a larger predeclared sweep pass e.g. `--seeds 2026 2027 2028` and
+provide every seed × variant combination (nine directories with
+`--follow-up`). Declare the seed set before training. Missing, duplicate
+or extra runs are errors. Rejected fits remain listed but are never deployed.
+
 
 ## Independent field review
 

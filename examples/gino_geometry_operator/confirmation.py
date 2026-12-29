@@ -116,7 +116,10 @@ def _score(reference, value, widths, loads):
     }
 
 
-def confirm(roots, *, follow_up=False):
+def confirm(roots, *, follow_up=False, seeds=(2026, 2027)):
+    seeds = tuple(seeds)
+    if len(seeds) < 2 or len(set(seeds)) != len(seeds):
+        raise ValueError("Declare at least two distinct seeds before comparison.")
     design = FOLLOW_UP if follow_up else WIDTHS
     widths, loads = np.array(list(product(design, LOADS))).T
     runs, models, signatures = [], {}, set()
@@ -153,9 +156,9 @@ def confirm(roots, *, follow_up=False):
         if model is not None:
             models[name] = model
 
-    expected = set(product((2026, 2027), (None, "half_cos"), (0.45,)))
+    expected = set(product(seeds, (None, "half_cos"), (0.45,)))
     if follow_up:
-        expected |= set(product((2026, 2027), ("half_cos",), (1.5,)))
+        expected |= set(product(seeds, ("half_cos",), (1.5,)))
     if signatures != expected:
         raise ValueError("Supply all required variants and seeds, including rejected runs.")
     audit = {}
@@ -187,6 +190,7 @@ def confirm(roots, *, follow_up=False):
         }
     return {
         "runs": runs,
+        "required_seeds": seeds,
         "widths_m": design,
         "loads_W_m3": LOADS,
         "sample_fingerprints": reference["samples"],
@@ -198,10 +202,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roots", type=Path, nargs="+")
     parser.add_argument("--follow-up", action="store_true")
+    parser.add_argument("--seeds", nargs="+", type=int, default=[2026, 2027])
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     encoded = json.dumps(
-        confirm(args.roots, follow_up=args.follow_up), allow_nan=False, indent=2
+        confirm(args.roots, follow_up=args.follow_up, seeds=args.seeds), allow_nan=False, indent=2
     )
     with args.output.open("x") as stream:
         stream.write(encoded + "\n")

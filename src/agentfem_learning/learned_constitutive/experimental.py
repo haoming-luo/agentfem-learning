@@ -14,9 +14,12 @@ from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 import numpy as np
-from agentfem.constitutive import MaterialLoadingPath
+
+if TYPE_CHECKING:
+    from agentfem.constitutive import MaterialLoadingPath
 
 
 def _readonly(values, *, ndim: int, name: str) -> np.ndarray:
@@ -335,6 +338,8 @@ def uniaxial_stress_free_path(
     stress = np.zeros_like(strain)
     strain_control = np.zeros((3, 3), dtype=bool)
     strain_control[axis, axis] = True
+    from agentfem.constitutive import MaterialLoadingPath
+
     return MaterialLoadingPath(
         coordinate=history.coordinate,
         strain=strain,

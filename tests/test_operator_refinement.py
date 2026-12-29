@@ -385,3 +385,16 @@ def test_ensemble_disagreement_is_per_case_and_not_labelled_as_calibrated_error(
     assert evidence.case_risk[0] == pytest.approx(0.0)
     assert evidence.case_risk[1] > 0.0
     assert "not_calibrated_uncertainty" in evidence.summary()["semantics"]
+
+
+def test_disagreement_is_independent_of_chunk_size_and_units():
+    def risk(scale):
+        return operator_ensemble_disagreement(
+            [{"field": scale}, {"field": 2 * scale}]
+        ).case_risk
+
+    scales = np.array([1e-270, 0.0, 1e270])
+    assert risk(scales) == pytest.approx((1 / 3, 0, 1 / 3))
+    assert risk(scales) == tuple(risk(np.array([v]))[0] for v in scales)
+    with pytest.raises(ValueError, match="real-valued"):
+        risk(np.array([1j]))

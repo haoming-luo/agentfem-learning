@@ -1,0 +1,12 @@
+# Released packages, independent of the development checkout.
+name: agentfem-ai
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - agentfem=0.6.2
+  - pytorch>=2,<3
+  - pip
+  - pip:
+      - agentfem-learning[xdem,neuraloperator,constitutive]==0.1.0

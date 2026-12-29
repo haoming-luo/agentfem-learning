@@ -25,6 +25,7 @@ def _compare(root, archive):
             "examples/learned_constitutive_denim/cyclic_patch/*.md",
             "examples/learned_constitutive_denim/calibration_evidence_template.json",
             "examples/xdem_project/agentfem.toml",
+            "examples/model_releases/agentfem.toml",
         )
         for item in root.glob(pattern)
     }

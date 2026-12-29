@@ -151,7 +151,11 @@ def evaluate(
             "wheel_installed": ok,
             "receipt_matches": receipt_ok,
             "package_files_match": contents_match,
-            "location": location,
+            "location": location if digest else None,
+            "receipt_status": (
+                "verified" if ok else "mismatch" if receipt_ok or (digest and candidate)
+                else "not_checked" if digest else location
+            ),
             "archive_sha256": digest,
         }
         installed_ok = installed_ok and ok
@@ -220,6 +224,7 @@ def evaluate(
         "extension_version": extension.spec.version,
         "entry_point": entry_point.value,
         "installed_wheel": installed_ok,
+        "acceptance_scope": "release" if require_installed_wheels else "runtime",
         "core_modified": (
             None
             if installed["agentfem"]["package_files_match"] is None
@@ -282,8 +287,9 @@ def main() -> None:
     parser.add_argument("--companion-commit")
     parser.add_argument(
         "--allow-source-install",
+        "--runtime-only",
         action="store_true",
-        help="Developer-only: exercise the contract without proving wheel installation.",
+        help="Check runtime behaviour only; this does not prove release wheel identity.",
     )
     options = parser.parse_args()
     report = evaluate(

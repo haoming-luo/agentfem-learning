@@ -12,7 +12,9 @@ import numpy as np
 from agentfem.constitutive import (
     MaterialApplicabilityError,
     MaterialLoadingPath,
+    SmallStrainMaterialPointBatchInput,
     SmallStrainMaterialPointInput,
+    validated_small_strain_batch_update,
     validated_small_strain_update,
 )
 
@@ -388,4 +390,75 @@ def run_small_strain_material_history(
     return result
 
 
-__all__ = ["LearnedMaterialHistory", "run_small_strain_material_history"]
+def run_small_strain_material_histories(material, paths):
+    """Run synchronized strain paths as independent points in one batch per knot.
+
+    No padding, interpolation or implicit resampling. Failure rejects the batch;
+    no partial trajectories are returned. Mixed control stays on the scalar path.
+    """
+    paths = tuple(paths)
+    if not paths or not all(isinstance(p, MaterialLoadingPath) for p in paths):
+        raise ValueError("Supply one or more MaterialLoadingPath objects.")
+    if not getattr(material, "rate_independent", False):
+        raise NotImplementedError("Batch histories require a rate-independent material.")
+    first = paths[0]
+    for path in paths:
+        if path.control != "strain" or path.temperature is not None:
+            raise NotImplementedError("Batch histories require isothermal strain control.")
+        if not np.allclose(path.strain[0], 0.0, rtol=0.0, atol=1e-14):
+            raise ValueError("Fresh histories must start at zero strain.")
+        if (
+            path.coordinate_name != first.coordinate_name
+            or path.coordinate_unit != first.coordinate_unit
+            or not np.array_equal(path.coordinate, first.coordinate)
+        ):
+            raise ValueError("Batch histories require a common coordinate grid and unit.")
+    schema = material.state_schema
+    state = np.repeat(schema.initial_state()[None, :], len(paths), axis=0)
+    stress = np.empty((len(paths), first.point_count, 3, 3))
+    states = np.empty((*stress.shape[:2], schema.size))
+    stored = np.empty(stress.shape[:2])
+    dissipated = np.empty(stress.shape[:2])
+    statuses = [[] for _ in paths]
+    diagnostics = [[] for _ in paths]
+    old = np.stack([p.strain[0] for p in paths])
+    for i, t in enumerate(first.coordinate):
+        current = np.stack([p.strain[i] for p in paths])
+        step = max(1, i)
+        request = SmallStrainMaterialPointBatchInput(
+            strain_old=old, strain_new=current,
+            time=t, time_increment=first.coordinate[step] - first.coordinate[step-1],
+            parameters=material.parameters, state_old=state,
+            state_schema=schema, parameter_schema=material.parameter_schema,
+        )
+        response = validated_small_strain_batch_update(material, request)
+        if response.minimum_suggested_time_scale < 1 - 1e-12:
+            raise RuntimeError(f"Cutback requested at batch knot {i}; refine all paths.")
+        stress[:, i] = response.cauchy_stress
+        states[:, i] = response.state_new
+        state = response.state_new.copy()
+        old = current
+        if response.stored_energy_density is None:
+            stored = None
+        elif stored is not None:
+            stored[:, i] = response.stored_energy_density
+        if response.dissipation_density_increment is None:
+            dissipated = None
+        elif dissipated is not None:
+            dissipated[:, i] = response.dissipation_density_increment
+        for j in range(len(paths)):
+            statuses[j].append(response.applicability[j])
+            diagnostics[j].append(dict(response.diagnostics[j]) if response.diagnostics else {})
+    return tuple(
+        LearnedMaterialHistory(
+            path=path, stress=stress[j].copy(), state=states[j].copy(),
+            stored_energy_density=None if stored is None else stored[j].copy(),
+            dissipation_density_increment=None if dissipated is None else dissipated[j].copy(),
+            applicability=tuple(statuses[j]), diagnostics=tuple(diagnostics[j]),
+            state_schema=schema,
+        )
+        for j, path in enumerate(paths)
+    )
+
+
+__all__ = ["LearnedMaterialHistory", "run_small_strain_material_histories", "run_small_strain_material_history"]

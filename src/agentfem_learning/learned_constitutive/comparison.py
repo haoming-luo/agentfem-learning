@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from numbers import Real
 
 import numpy as np
-from agentfem.constitutive import MaterialApplicabilityError
 from agentfem.provenance import content_fingerprint
 
 from .experimental import uniaxial_stress_metrics, validate_sample_partitions
@@ -135,8 +134,12 @@ def compare_histories(
             row = samples[name]
             try:
                 prediction = model(row.coordinate.copy(), row.strain.copy())
-            except MaterialApplicabilityError as exc:
-                if exc.status != "out_of_domain":
+            except RuntimeError as exc:
+                if getattr(exc, "status", None) != "out_of_domain":
+                    raise
+                from agentfem.constitutive import MaterialApplicabilityError
+
+                if not isinstance(exc, MaterialApplicabilityError):
                     raise
                 return {
                     "samples": metrics,
