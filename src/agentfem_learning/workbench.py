@@ -13,6 +13,7 @@ from types import MappingProxyType
 
 from agentfem import campaigns, datasets, learning, provenance
 
+from .multifidelity import MultiFidelityFitter
 from .neural_operators import (
     CampaignAcquisitionPlan,
     NeuralOperatorCampaignAdapter,
@@ -119,9 +120,17 @@ class FieldStudy:
             ):
                 raise ValueError("Training parameters differ from Campaign cases.")
 
+    def _fit_ids(self, training):
+        keys = dict.fromkeys(training.case_ids)
+        for fit in self.fitters.values():
+            if isinstance(fit, MultiFidelityFitter):
+                keys.update(dict.fromkeys(fit._pool_ids(self)))
+        return tuple(keys)
+
     def fit(self, training):
         """Fit all candidates on the same data. Do not read any review labels."""
         self._validate(training)
+        self._fit_ids(training)
         before = training.fingerprint
         models = {}
         seconds = {}
@@ -143,9 +152,12 @@ class FieldStudy:
                 raise ValueError("Duplicate candidate identity.")
             models[name] = model
         self._validate(training)
-        return FittedStudy(
+        result = FittedStudy(
             self, training, before, MappingProxyType(models), MappingProxyType(seconds)
         )
+        if any(isinstance(fit, MultiFidelityFitter) for fit in self.fitters.values()):
+            result._check_requests((*self._fit_ids(training), *self.reserved))
+        return result
 
 
 @dataclass(frozen=True)
@@ -160,6 +172,7 @@ class FittedStudy:
 
     def _check(self):
         self.study._validate(self.training)
+        self.study._fit_ids(self.training)
         if self.training.fingerprint != self.training_id:
             raise ValueError("Training changed; refit before use.")
 
@@ -173,6 +186,17 @@ class FittedStudy:
             identity = self.signature.request_id(request)
             if owners.setdefault(identity, group) != group:
                 raise ValueError("Different groups encode the same physical request.")
+
+    def _eligible(self, pending):
+        study = self.study
+        excluded = set(study._groups(study.reserved))
+        occupied = set(self.training.case_ids).union(pending, study.reserved)
+        eligible = sorted(set(study._rows) - occupied)
+        return [
+            k
+            for k, g in zip(eligible, study._groups(eligible), strict=True)
+            if g not in excluded
+        ]
 
     def propose(
         self,
@@ -191,11 +215,18 @@ class FittedStudy:
             raise ValueError("Require a positive batch size and Boolean disagreement.")
         if isinstance(pending_ids, str):
             raise TypeError("pending_ids must be a collection of case IDs.")
+        pending_ids = tuple(pending_ids)
+        # Require a nested design before any scoring or spending.
+        for fit in self.study.fitters.values():
+            if isinstance(fit, MultiFidelityFitter) and set(
+                self._eligible(pending_ids)
+            ).difference(fit._pool_ids(self.study)):
+                raise ValueError("Missing coarse anchors for eligible fine cases.")
         options = {
             "budget": budget,
             "maximum_candidates": maximum_candidates,
             "costs": costs,
-            "pending_ids": tuple(pending_ids),
+            "pending_ids": pending_ids,
             "minimum_spacing": minimum_spacing,
         }
         study = self.study
@@ -204,14 +235,7 @@ class FittedStudy:
             return base
         if len(self.models) < 2:
             raise ValueError("Disagreement requires at least two predictors.")
-        excluded = set(study._groups(study.reserved))
-        occupied = set(self.training.case_ids).union(options["pending_ids"], study.reserved)
-        eligible = sorted(c.case_id for c in study.pool.cases if c.case_id not in occupied)
-        ids = [
-            k
-            for k, g in zip(eligible, study._groups(eligible), strict=True)
-            if g not in excluded
-        ]
+        ids = self._eligible(options["pending_ids"])
         scores = {}
         for offset in range(0, len(ids), batch_size):
             keys = ids[offset : offset + batch_size]
@@ -229,8 +253,7 @@ class FittedStudy:
         self._check()
         return study._plan(self.training, scores=scores, score_source=source, **options)
 
-    def refine(self, campaign, plan, *, expected_plan, output_directory=None):
-        """Spend only the explicitly pinned batch. Refit without replacing this study."""
+    def _approve(self, campaign, plan, expected_plan):
         self._check()
         if not isinstance(plan, CampaignAcquisitionPlan):
             raise TypeError("Require a Campaign acquisition plan.")
@@ -238,6 +261,7 @@ class FittedStudy:
         study = self.study
         if (
             expected_plan != plan.fingerprint
+            or receipt["training_fingerprint"] != self.training_id
             or receipt["campaign"] != campaign.name
             or receipt["pool_fingerprint"]
             != study._plan(self.training, budget=0, maximum_candidates=1).summary()[
@@ -247,8 +271,20 @@ class FittedStudy:
             or tuple(receipt["reserved_axes"]) != study.group_axes
         ):
             raise ValueError("Acquisition does not match the approved plan and study.")
-        self._check_requests((*self.training.case_ids, *study.reserved, *plan.case_ids))
+        for fit in study.fitters.values():
+            if isinstance(fit, MultiFidelityFitter) and not set(plan.case_ids).issubset(
+                fit._pool_ids(study)
+            ):
+                raise ValueError("Missing coarse anchors for proposed fine cases.")
+        self._check_requests((*study._fit_ids(self.training), *study.reserved, *plan.case_ids))
         self._check()
+
+    def refine(self, campaign, plan, *, expected_plan, output_directory=None):
+        """Spend only the explicitly pinned batch. Refit without replacing this study."""
+        self._approve(campaign, plan, expected_plan)
+        if "context" in plan.summary():
+            raise ValueError("Use the original acquisition ledger to debit this plan.")
+        study = self.study
         acquired = study.adapter.acquire(
             campaign, self.training, plan, output_directory=output_directory
         )
@@ -281,7 +317,7 @@ class FittedStudy:
         self._check()
         study = self.study
         parts = {
-            "training": self.training.case_ids,
+            "training": study._fit_ids(self.training),
             "validation": study.validation,
             "calibration": study.calibration,
             "test": study.test,
@@ -355,4 +391,61 @@ def assess_field_cost(
         "online_seconds": float(online_seconds),
         "baseline_seconds": baseline,
         "break_even_cohorts": math.ceil(preparation_seconds / saving) if saving > 0 else None,
+    }
+
+
+def audit_field_trials(trials, *, expected_runs, preparation_seconds, iid_confidence=None):
+    """Compare paired timing repeats on one fixed, independently checked cohort.
+
+    trials are (field_run, complete online seconds, reference seconds by request).
+    Repetitions measure timing variation, not additional independent evidence.
+    Supply iid_confidence only for a prespecified random cohort and fixed policy.
+    """
+    from statistics import median
+
+    trials = tuple(trials)
+    pins = tuple(expected_runs)
+    if len(pins) < 3 or len(set(pins)) != len(pins) or len(trials) != len(pins):
+        raise ValueError("Require at least three distinct pinned trials, in order.")
+    rows = []
+    profiles = set()
+    for (record, elapsed, baseline), pin in zip(trials, pins, strict=True):
+        report = assess_field_cost(
+            record,
+            expected_run=pin,
+            preparation_seconds=preparation_seconds,
+            online_seconds=elapsed,
+            reference_seconds=baseline,
+        )
+        rows.append(report)
+        profiles.add(
+            provenance.content_fingerprint(
+                {
+                    **{k: v for k, v in record.items() if k not in ("run_id", "decisions")},
+                    "decisions": [
+                        {k: v for k, v in row.items() if k != "elapsed_seconds"}
+                        for row in record["decisions"]
+                    ],
+                }
+            )
+        )
+
+    result = {"schema": "learning.field-trials.v1", "trials": rows}
+    if len(profiles) != 1:
+        return {**result, "status": "inconsistent"}
+    audit = learning.field_run_summary(
+        trials[0][0], expected_run=pins[0], iid_confidence=iid_confidence
+    )
+    result["cohort"] = audit
+    if rows[0]["status"] in {"incomplete", "unverified"}:
+        return {**result, "status": rows[0]["status"]}
+    savings = [row["baseline_seconds"] - row["online_seconds"] for row in rows]
+    ratios = [row["baseline_seconds"] / row["online_seconds"] for row in rows]
+    worst = min(savings)
+    return {
+        **result,
+        "status": "estimated" if worst > 0 else "no_saving" if max(savings) <= 0 else "mixed",
+        "speedup": {"min": min(ratios), "median": median(ratios), "max": max(ratios)},
+        "median_saved_seconds": median(savings),
+        "break_even_cohorts": math.ceil(preparation_seconds / worst) if worst > 0 else None,
     }

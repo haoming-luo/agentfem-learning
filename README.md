@@ -12,7 +12,7 @@ own models with the core alone.
 In an existing AgentFEM environment (Python 3.11 or 3.12), add the companion:
 
 ```bash
-python -m pip install "agentfem-learning==0.1.1"
+python -m pip install "agentfem-learning==0.1.2"
 python -m agentfem_learning doctor
 ```
 
@@ -23,7 +23,7 @@ use [environment-ai.yml](environment-ai.yml): `conda env create -f environment-a
 It requests PyTorch separately from AgentFEM. Conda is not required for
 data-only work. A Python-only install does not supply the finite-element backend.
 
-From the [source tree](https://github.com/haoming-luo/agentfem-learning/tree/v0.1.1),
+From the [source tree](https://github.com/haoming-luo/agentfem-learning/tree/v0.1.2),
 compare a fitted elastic law with a nominal one. Specimen A supplies the fit,
 B selects the law, and C tests the frozen choice. These are synthetic histories.
 
@@ -60,6 +60,7 @@ or try a [two-hole plate with finite-element references](examples/structural_tra
 | I want to… | Start here |
 | --- | --- |
 | Fit a model, select more simulations and review predictions | [Field workbench](docs/workbench.md) · [Runnable study](examples/model_releases/active.py) |
+| Spend a fixed simulation budget and compare two fidelities | [Two-round study](examples/model_releases/multifidelity.py) · [Recovery and cost audit](docs/workbench.md#repeated-acquisition) |
 | Check a private model without sharing weights | [Author and reviewer kit](examples/field_review_kit/README.md) · [Offline summary](docs/review_summary.md) |
 | Compare fields from different meshes or solvers | [Common probes](examples/independent_fields/README.md) |
 | Learn a field across loads or geometries | [FNO and GINO](docs/neural_operators.md) · [Sampling budget](examples/budgeted_fields/README.md) |

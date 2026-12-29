@@ -9,4 +9,4 @@ dependencies:
   - pytorch>=2,<3
   - pip
   - pip:
-      - agentfem-learning[xdem,neuraloperator,constitutive]==0.1.1
+      - agentfem-learning[xdem,neuraloperator,constitutive]==0.1.2

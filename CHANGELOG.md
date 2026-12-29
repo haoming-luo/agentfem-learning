@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.2
+
+Use AgentFEM 0.6.2 for the [field workbench](docs/workbench.md).
+
+- Budget successive batches with a local acquisition ledger. Restore paid
+  labels after an interrupted fit without rerunning the solver.
+- Train an additive multi-fidelity predictor. Reserve validation, calibration
+  and test groups at both resolutions and check the combined field.
+- Compare repeated, checked workloads on the same requests. Keep repeated
+  timings distinct from independent samples and include solver fallbacks.
+- Run the [two-resolution rod](examples/model_releases/README.md) from
+  acquisition to a replayable result. No new mandatory dependencies.
+
 ## 0.1.1
 
 Use AgentFEM 0.6.2 for the field workbench. The base package still supports

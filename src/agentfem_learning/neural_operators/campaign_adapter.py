@@ -95,6 +95,7 @@ class NeuralOperatorCampaignAdapter:
         output_directory=None,
         minimum_trust_level=None,
         quality=None,
+        _reserve=None,
     ):
         """Buy a path or pool selection only after checking the training contract."""
         from .acquisition import CampaignAcquisitionPlan
@@ -122,6 +123,8 @@ class NeuralOperatorCampaignAdapter:
             if fixed_parameters is not None or tuple(reserved_values):
                 raise ValueError("Declare fixed and reserved designs in the candidate pool.")
             receipt = plan.summary()
+            if "context" in receipt and _reserve is None:
+                raise ValueError("Use the original acquisition ledger to debit this plan.")
             if set(receipt["observed_ids"]) != set(training.case_ids):
                 raise ValueError("Acquisition observed IDs differ from training data.")
             if receipt["training_fingerprint"] != training.fingerprint:
@@ -153,6 +156,8 @@ class NeuralOperatorCampaignAdapter:
             raise RuntimeError("Pool acquisition requires Campaign.input_manifest().")
         if inspect is not None and _json_safe(inspect()) != identity:
             raise ValueError("Campaign scientific inputs changed before acquisition.")
+        if _reserve is not None:
+            _reserve()
         report = campaign.run(bound, output_directory=output_directory)
         additions = self.assemble(
             report,

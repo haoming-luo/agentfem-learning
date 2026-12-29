@@ -6,9 +6,36 @@ the archived result, two trusted pins, the paired AgentFEM core and NumPy.
 No weights, network, live journal, companion or FEM backend are needed to
 review it.
 
+## Compare two fidelities under a fixed budget
+
+With AgentFEM 0.6.2, Learning 0.1.2 and DOLFINx, run:
+
+```sh
+python multifidelity.py paired
+```
+
+This explicitly buys **41 cheap midpoint solutions, 9 training FEM solves
+and 21 evaluation FEM solves**. Five initial FEM cases seed two batches
+of two, ranked by model disagreement and distance. The coarse model uses
+eight constant conductivity cells. The fine model uses Q1 elements on a
+128 × 16 strip. Both report temperature rise at the same 65 positions.
+Compare fine-only POD against a coarse POD plus learned residual. Selection
+uses four gradients; calibration uses 199 and confirmation uses another
+200, checked by independent heat-flux integration. These published designs
+are regression examples; replace all holdouts for new scientific claims.
+
+Each of three timing repeats includes three checked direct queries and
+two online FEM fallbacks, versus five separate checked FEM solutions.
+Inspect `paired/result.json` for acquisition and timing summaries,
+`evaluation.json` for errors, and `repeat-*/result.json` for per-run
+evidence. Timings include case generation, fitting and review as preparation,
+but exclude interpreter startup and final export. Keep the seal separately.
+These five fixed requests do not support IID claims. See the
+[recovery and audit contracts](../../docs/workbench.md#repeated-acquisition).
+
 ## Train, review, then route
 
-From this folder, use AgentFEM-Learning 0.1.1 with AgentFEM 0.6.2
+From this folder, use AgentFEM-Learning 0.1.2 with AgentFEM 0.6.2
 and DOLFINx. Each directory must be new. See the [API guide](../../docs/workbench.md).
 
 ```sh
