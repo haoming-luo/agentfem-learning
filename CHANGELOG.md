@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
+
+Use AgentFEM 0.6.2 for the field workbench. The base package still supports
+AgentFEM 0.5.2 for older workflows and does not require PyTorch.
 
 - Check installed providers on demand. Keep history comparison usable without
   the mechanics runtime; test the 0.6.2 core alongside main and 0.5.2.

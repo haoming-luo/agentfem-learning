@@ -1,7 +1,7 @@
 # From a finite-element campaign to a reviewed prediction
 
 Use the [rod study](../examples/model_releases/active.py) as a template.
-It uses AgentFEM 0.6.2, the development Learning wheel, and DOLFINx. No
+It uses AgentFEM 0.6.2, AgentFEM-Learning 0.1.1 and DOLFINx. No
 Torch dependency. For interpolating known cases or checking a submitted
 table, start instead with [the smaller examples](../README.md#choose-a-workflow).
 

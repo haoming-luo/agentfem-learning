@@ -77,7 +77,7 @@ def check(q, outputs):
 def run(directory):
     if not hasattr(learning, "ModelReleases"):
         raise RuntimeError(
-            "feature_missing: ModelReleases requires the paired development core"
+            "feature_missing: ModelReleases is unavailable; use AgentFEM 0.6.2"
         )
     directory.mkdir(exist_ok=False, parents=True)
     spec = problem()

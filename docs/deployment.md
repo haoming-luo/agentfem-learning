@@ -5,9 +5,9 @@ For a small model lifecycle rehearsal first try
 It uses a local project controller and a confirmed field review. An operator
 checkpoint that loads successfully is not itself permission to deploy it.
 
-Use paired development wheels with the neuraloperator extra and a core that
-exports `agentfem.learning.predict_fields`. Version strings alone do not
-identify a development build. This is a local, CPU example; run from the
+Use AgentFEM 0.6.2 with `agentfem-learning[neuraloperator]==0.1.1`.
+The core must expose `agentfem.learning.predict_fields`.
+This is a local, CPU example; run from the
 companion repository with a fresh output directory.
 
 ```bash
@@ -101,7 +101,7 @@ Register any custom architecture before activating its extension.
 
 ## Compare a deployed operator on a new problem
 
-With the paired development core, pass a **problem-owned** signature to a
+With AgentFEM 0.6.2, pass a **problem-owned** signature to a
 sealed operator. This is a direct, live candidate for `learning.evaluate_fields`,
 not permission to deploy it. Route and charge for high-fidelity calculations
 only after independent review, never inside a candidate.
